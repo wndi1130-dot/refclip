@@ -1,0 +1,23 @@
+# Rust build outputs
+**/target/
+**/*.rs.bk
+
+# Compiled local binaries & machine-specific runtime configs
+bin/*.exe
+bin/*.prev*
+bin/refclip.config.json
+bin/com.refclip.host.json
+
+# Personal handoff notes & local scratch
+00_인계.md
+scratch/
+*.log
+
+# Secrets / signing keys / OS clutter
+*.pem
+*.key
+.env
+.env.*
+node_modules/
+.DS_Store
+Thumbs.db

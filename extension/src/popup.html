@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RefClip</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hero">
+    <div class="brand">
+      <span class="dot" id="statusDot" aria-hidden="true"></span>
+      <div class="brand-text">
+        <h1>RefClip</h1>
+        <p class="sub" id="statusText">연결 확인 중…</p>
+      </div>
+    </div>
+    <div class="hero-actions">
+      <button type="button" class="btn btn-ghost" id="openGalleryBtn">모아보기 HTML</button>
+      <button type="button" class="btn btn-gold" id="startPickerBtn">
+        무엇을 저장할까요? <span class="kbd">Alt+S</span>
+      </button>
+    </div>
+  </header>
+
+  <section class="disconnect-box" id="disconnectBox" hidden>
+    <p class="err-title">Native Host 에 연결하지 못했습니다</p>
+    <p class="err-desc" id="disconnectReason"></p>
+    <code class="cmd">powershell -ExecutionPolicy Bypass -File "D:\refclip\install.ps1"</code>
+  </section>
+
+  <p class="feedback" id="actionFeedback" role="status" aria-live="polite"></p>
+
+  <section class="buckets" aria-label="저장 대상 분류">
+    <button type="button" class="bucket-chip" id="bucketXBtn" title="클릭하면 00_모아보기.html 의 X (미분류) 구역으로 바로 이동합니다">
+      <span class="bucket-tag">X</span>
+      <span class="bucket-name">X (미분류)</span>
+      <span class="bucket-meta" id="xCountBadge">HTML 열기 →</span>
+    </button>
+    <button type="button" class="bucket-chip" id="bucketPinBtn" title="클릭하면 00_모아보기.html 의 핀터레스트 (미분류) 구역으로 바로 이동합니다">
+      <span class="bucket-tag">PIN</span>
+      <span class="bucket-name">핀터레스트 (미분류)</span>
+      <span class="bucket-meta" id="pinCountBadge">HTML 열기 →</span>
+    </button>
+  </section>
+
+  <section class="classify-bar" aria-label="미분류 AI 자동 분류">
+    <button type="button" class="classify-btn" id="classifyBtn" title="미분류 파일 목록과 기존 폴더 규칙을 AI 에이전트에 바로 붙여넣을 프롬프트로 복사합니다">
+      <span class="classify-left">
+        <span class="classify-spark" aria-hidden="true">✦</span>
+        <span class="classify-title">미분류 분류하기</span>
+        <span class="classify-sub">클릭 → AI 에이전트에 Ctrl+V 로 바로 정리</span>
+      </span>
+      <span class="classify-badge" id="unclassifiedTotalBadge">0건</span>
+    </button>
+    <button type="button" class="classify-preview-btn" id="togglePromptPreviewBtn" hidden title="복사된 프롬프트 미리보기">보기</button>
+  </section>
+
+  <section class="drawer-panel" id="promptPreviewPanel" hidden>
+    <div class="panel-hint">아래 내용이 클립보드에 복사되었습니다 — AI 에이전트 채팅창에 바로 붙여넣으세요</div>
+    <textarea class="prompt-box" id="promptPreviewText" readonly></textarea>
+  </section>
+
+  <div class="drawer-tabs">
+    <button type="button" class="tab-toggle" id="toggleRecentBtn" aria-expanded="false" aria-controls="recentPanel">
+      <span>최근 저장 <b id="recentCount">0</b></span>
+      <span class="chev">▾</span>
+    </button>
+    <button type="button" class="tab-toggle" id="toggleDetailBtn" aria-expanded="false" aria-controls="detailPanel">
+      <span>상세 보기</span>
+      <span class="chev">▾</span>
+    </button>
+  </div>
+
+  <section class="drawer-panel" id="recentPanel" hidden>
+    <div class="panel-hint">항목을 누르면 <b>00_모아보기.html</b> 해당 구역으로 바로 이동해 확인합니다</div>
+    <ul class="recent-list" id="recentList">
+      <li class="empty">아직 RefClip 으로 저장한 항목이 없습니다</li>
+    </ul>
+  </section>
+
+  <section class="drawer-panel" id="detailPanel" hidden>
+    <dl class="detail-grid">
+      <dt>X 저장 폴더</dt>
+      <dd><code id="detailXDir">연결 후 표시</code></dd>
+      <dt>핀터레스트 폴더</dt>
+      <dd><code id="detailPinDir">연결 후 표시</code></dd>
+      <dt>원본 아카이브</dt>
+      <dd><code id="detailArchiveDir">연결 후 표시</code></dd>
+      <dt>사용 방법</dt>
+      <dd><b>무엇을 저장할까요?</b> 클릭 → 카드의 <b>바로 저장</b> 또는 여러 개 선택 후 <b>원본 저장</b> (저장 중에도 계속 다음 항목 선택 가능)</dd>
+    </dl>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

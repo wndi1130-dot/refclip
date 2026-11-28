@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-extension:
+    name: Windows (Rust Host + Studio Gallery + Extension JS)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify ffmpeg availability
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+          ffmpeg -version | Select-Object -First 1
+
+      - name: Extension JS syntax check & parser unit tests
+        shell: pwsh
+        run: |
+          Get-ChildItem extension/src/*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          node extension/tests/parsers.test.mjs
+
+      - name: Studio Gallery (gallery/) fmt, clippy, 99 tests (incl. live Chrome) & release build
+        working-directory: gallery
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release --bin refgallery --bin refserve
+
+      - name: Native Host (native/) fmt, clippy & 24 tests (incl. 10-thread NTFS stress & HLS remux)
+        working-directory: native
+        shell: pwsh
+        env:
+          REFCLIP_REFGALLERY_BIN: ${{ github.workspace }}\gallery\target\release\refgallery.exe
+          REFCLIP_REFSERVE_BIN: ${{ github.workspace }}\gallery\target\release\refserve.exe
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -j 1
+          cargo build --release -j 1

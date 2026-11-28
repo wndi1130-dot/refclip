@@ -1,0 +1,99 @@
+{
+  "manifest_version": 3,
+  "name": "RefClip — X·핀터레스트 래퍼런스 원클릭 저장",
+  "short_name": "RefClip",
+  "version": "1.0.0",
+  "description": "X(트위터)와 핀터레스트의 원본 이미지·영상을 원클릭으로 SSD 래퍼런스 원본·모아보기 HTML에 바로 저장합니다.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxaT9awO/fhw+akfwntZJZXqSvdhqUjwefp4r3tzEltLZs9a5oWW9JUvTnLxGKnGuFADNUWU902ChNKQ5jYeHY5CXXCtM7Or6MgOOVG/Jmf3Qe6HhekrJiQzmN3KrBZbBDbbrEzVlKwIp9vcYBYa30ZgHlrQqtyGis5t5Ga7BDASAv2OE+SJNMbDE8/02l2vMhrLzxDQgqOibRliarnasve8MDQRnKIvTXOHEVLjkU75rqdlFnZV8HkBLaS7kJdfn1QVnvBMIVL3adWaSUYKAUWvP7gNEvRwUyTQezfyt5ojXlZ5pOlLXhgSItHdjf96D0IbZoG8PCh8GdwZGwbDdbwIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "contextMenus",
+    "activeTab",
+    "tabs",
+    "scripting",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "https://x.com/*",
+    "https://twitter.com/*",
+    "https://*.pinterest.com/*",
+    "https://*.pinterest.co.kr/*",
+    "https://*.pinterest.jp/*",
+    "https://*.pinimg.com/*",
+    "https://*.twimg.com/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "RefClip — 래퍼런스 원클릭 저장",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "save-current-page": {
+      "suggested_key": {
+        "default": "Alt+S"
+      },
+      "description": "현재 보고 있는 X 글 / 핀터레스트 핀을 래퍼런스에 저장"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://*.pinterest.com/*",
+        "https://*.pinterest.co.kr/*",
+        "https://*.pinterest.jp/*"
+      ],
+      "js": [
+        "src/page-hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://*.pinterest.com/*",
+        "https://*.pinterest.co.kr/*",
+        "https://*.pinterest.jp/*"
+      ],
+      "js": [
+        "src/shared.js",
+        "src/content.js"
+      ],
+      "css": [
+        "src/content.css"
+      ],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    },
+    {
+      "matches": [
+        "http://127.0.0.1:5191/*",
+        "http://localhost:5191/*"
+      ],
+      "js": [
+        "src/gallery-bridge.js"
+      ],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ]
+}

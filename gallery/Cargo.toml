@@ -1,0 +1,23 @@
+[package]
+name = "refgallery"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust Studio Gallery HTML generator & HTTP Range server for RefClip reference collections"
+
+[lib]
+name = "refgallery"
+path = "src/lib.rs"
+
+[[bin]]
+name = "refgallery"
+path = "src/main.rs"
+
+[[bin]]
+name = "refserve"
+path = "src/bin/refserve.rs"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true

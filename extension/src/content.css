@@ -1,0 +1,534 @@
+/* RefClip v4 UI (`rc4-*` 독립 네임스페이스 — 이전 버전 CSS 충돌 0%) */
+
+/* 1. 우측 가장자리 런처 + 숨기기(×) 버튼 */
+.rc4-edge {
+  position: fixed;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2147483640;
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 10px 0 0 10px;
+  overflow: hidden;
+  background: rgba(18, 18, 18, 0.94);
+  border: 1px solid rgba(255, 212, 94, 0.55);
+  border-right: none;
+  box-shadow: -4px 6px 20px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+  font-family: "Malgun Gothic", "맑은 고딕", system-ui, sans-serif;
+}
+
+.rc4-edge.rc4-hidden {
+  display: none;
+}
+
+.rc4-edge.rc4-busy {
+  border-color: rgba(96, 165, 250, 0.85);
+}
+
+.rc4-edge.rc4-busy .rc4-edge-dot {
+  background: #60a5fa;
+  box-shadow: 0 0 0 4px rgba(96, 165, 250, 0.25);
+}
+
+.rc4-edge.rc4-busy .rc4-edge-open {
+  color: #93c5fd;
+}
+
+.rc4-edge-open {
+  all: unset;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 10px 9px 13px;
+  color: #ececec;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.rc4-edge-open:hover {
+  background: #ffd45e;
+  color: #121212;
+}
+
+.rc4-edge-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ffd45e;
+  flex-shrink: 0;
+}
+
+.rc4-edge-open:hover .rc4-edge-dot {
+  background: #121212;
+}
+
+.rc4-edge-hide {
+  all: unset;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  color: #9a9a9a;
+  font-size: 15px;
+  font-weight: 700;
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+}
+
+.rc4-edge-hide:hover {
+  background: rgba(255, 107, 107, 0.24);
+  color: #ff9a9a;
+}
+
+/* 2. 문서 좌표 1:1 GPU 스크롤 선택 네모 박스 레이어 (clip-path 로 헤더·사이드바 0% 침범) */
+#rc4-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  min-height: 100vh;
+  overflow: visible;
+  z-index: 2147483644;
+  pointer-events: none;
+}
+
+.rc4-box {
+  position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  pointer-events: auto;
+  cursor: pointer;
+  border-radius: 12px;
+  border: 2px dashed rgba(255, 212, 94, 0.88);
+  background: rgba(18, 18, 18, 0.1);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 8px;
+  user-select: none;
+  will-change: transform;
+  transition: background 0.1s ease, border-color 0.1s ease, box-shadow 0.1s ease;
+}
+
+.rc4-box:hover {
+  border-style: solid;
+  border-color: #ffd45e;
+  background: rgba(255, 212, 94, 0.16);
+  box-shadow: inset 0 0 0 2px rgba(255, 212, 94, 0.45);
+}
+
+.rc4-box.rc4-selected {
+  border-style: solid;
+  border-width: 3px;
+  border-color: #ffd45e;
+  background: rgba(255, 212, 94, 0.24);
+  box-shadow: 0 0 0 3px rgba(255, 212, 94, 0.35);
+}
+
+.rc4-box.rc4-already {
+  border-color: rgba(74, 222, 128, 0.85);
+}
+
+.rc4-box.rc4-saving {
+  border-style: solid;
+  border-color: #60a5fa;
+  background: rgba(96, 165, 250, 0.16);
+  cursor: progress;
+}
+
+.rc4-box.rc4-saving .rc4-badge {
+  border-color: #60a5fa;
+  color: #60a5fa;
+}
+
+.rc4-box.rc4-saving .rc4-hint {
+  opacity: 1;
+  background: rgba(24, 34, 52, 0.94);
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.65);
+}
+
+/* 정원형 30×30 정중앙 배지 (+ / ✓ / 숫자) */
+.rc4-badge {
+  align-self: flex-end;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  background: rgba(18, 18, 18, 0.94);
+  border: 2px solid #ffd45e;
+  color: #ffd45e;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+}
+
+.rc4-badge svg {
+  display: block;
+}
+
+.rc4-box.rc4-selected .rc4-badge {
+  background: #ffd45e;
+  color: #121212;
+}
+
+.rc4-box.rc4-already .rc4-badge {
+  border-color: #4ade80;
+  color: #4ade80;
+}
+
+.rc4-kind {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  background: #ffd45e;
+  color: #121212;
+  font-family: "Malgun Gothic", system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 4px 8px;
+  border-radius: 999px;
+}
+
+.rc4-kind[hidden] {
+  display: none;
+}
+
+.rc4-hint {
+  all: unset;
+  box-sizing: border-box;
+  align-self: flex-end;
+  background: rgba(18, 18, 18, 0.92);
+  color: #ffd45e;
+  border: 1px solid rgba(255, 212, 94, 0.65);
+  font-family: "Malgun Gothic", system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 800;
+  padding: 5px 10px;
+  border-radius: 7px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease, background 0.1s ease, color 0.1s ease;
+}
+
+.rc4-box:hover .rc4-hint {
+  opacity: 1;
+}
+
+.rc4-box:hover .rc4-hint.rc4-instant-btn {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.rc4-hint.rc4-instant-btn:hover {
+  background: #ffd45e;
+  color: #121212;
+  border-color: #ffd45e;
+}
+
+.rc4-box.rc4-selected .rc4-hint {
+  opacity: 1;
+  background: #ffd45e;
+  color: #121212;
+  border-color: #ffd45e;
+}
+
+/* 3. 우측 상단 가로형 플로팅 독 */
+.rc4-dock {
+  position: fixed;
+  top: 68px;
+  right: 20px;
+  bottom: auto;
+  height: auto;
+  z-index: 2147483647;
+  display: none;
+  align-items: center;
+  gap: 14px;
+  min-width: 560px;
+  max-width: calc(100vw - 40px);
+  padding: 11px 14px 11px 16px;
+  border-radius: 12px;
+  background: rgba(18, 18, 18, 0.97);
+  color: #ececec;
+  border: 1px solid rgba(255, 212, 94, 0.6);
+  box-shadow: 0 14px 42px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(10px);
+  font-family: "Malgun Gothic", "맑은 고딕", system-ui, sans-serif;
+}
+
+.rc4-dock.rc4-show {
+  display: flex;
+}
+
+.rc4-dock-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rc4-dock-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ffd45e;
+  box-shadow: 0 0 0 4px rgba(255, 212, 94, 0.22);
+  flex-shrink: 0;
+}
+
+.rc4-dock-meta {
+  min-width: 0;
+}
+
+.rc4-dock-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #ececec;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.rc4-dock-bucket {
+  font-size: 11px;
+  font-weight: 800;
+  color: #121212;
+  background: #ffd45e;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.rc4-dock-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #b0b0b0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc4-dock-thumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rc4-dock-thumb {
+  width: 30px;
+  height: 30px;
+  border-radius: 5px;
+  object-fit: cover;
+  border: 1px solid rgba(255, 212, 94, 0.75);
+}
+
+.rc4-dock-more {
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffd45e;
+  padding: 0 4px;
+}
+
+.rc4-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.rc4-dock-count {
+  font-size: 12px;
+  font-weight: 800;
+  color: #ffd45e;
+  padding: 0 4px;
+}
+
+.rc4-dock-btn {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid #3c3c3c;
+  background: #242424;
+  color: #ececec;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rc4-dock-btn:hover:not(:disabled) {
+  border-color: #ffd45e;
+}
+
+.rc4-dock-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rc4-dock-btn.rc4-primary {
+  background: #ffd45e;
+  border-color: #ffd45e;
+  color: #121212;
+}
+
+.rc4-dock-close {
+  all: unset;
+  cursor: pointer;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  color: #9a9a9a;
+  font-size: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rc4-dock-close:hover {
+  background: #2c2c2c;
+  color: #ececec;
+}
+
+/* 4. X 액션바 단건 버튼 */
+.rc4-quick-btn {
+  all: unset;
+  box-sizing: border-box;
+  margin-left: 8px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 212, 94, 0.55);
+  background: rgba(18, 18, 18, 0.9);
+  color: #ececec;
+  font-family: "Malgun Gothic", system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
+.rc4-quick-btn:hover,
+.rc4-quick-btn[data-rc-state="saved"] {
+  background: #ffd45e;
+  border-color: #ffd45e;
+  color: #121212;
+}
+
+/* 5. 우측 상단 컴팩트 토스트 (bottom: auto; height: auto 로 절대 세로로 늘어남 방지!) */
+.rc4-toast {
+  position: fixed;
+  right: 20px;
+  top: 136px;
+  bottom: auto;
+  height: auto;
+  max-height: 220px;
+  overflow: auto;
+  z-index: 2147483647;
+  width: min(410px, calc(100vw - 32px));
+  background: #1a1a1a;
+  color: #ececec;
+  border: 1px solid #303030;
+  border-right: 4px solid #ffd45e;
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-family: "Malgun Gothic", "맑은 고딕", system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.65);
+  opacity: 0;
+  transform: translateX(12px);
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.rc4-toast.rc4-show {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+}
+
+.rc4-toast.rc4-error {
+  border-right-color: #ff6b6b;
+}
+
+.rc4-toast.rc4-duplicate {
+  border-right-color: #9a9a9a;
+}
+
+.rc4-toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rc4-toast-head strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: #ffd45e;
+}
+
+.rc4-toast.rc4-error .rc4-toast-head strong {
+  color: #ff8a8a;
+}
+
+.rc4-toast-close {
+  all: unset;
+  cursor: pointer;
+  color: #9a9a9a;
+  font-size: 18px;
+  line-height: 1;
+  padding: 0 4px;
+}
+
+.rc4-toast-detail {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #c7c7c7;
+  white-space: pre-line;
+  word-break: break-word;
+}
+
+.rc4-toast-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.rc4-toast-btn {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid #3c3c3c;
+  color: #ececec;
+  background: #252525;
+}
+
+.rc4-toast-btn.rc4-primary {
+  background: #ffd45e;
+  border-color: #ffd45e;
+  color: #121212;
+}
