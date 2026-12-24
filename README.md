@@ -9,7 +9,7 @@ Stop opening tabs, hunting for original image URLs, fighting HLS `.m3u8` streams
 [![CI](https://github.com/wndi1130-dot/refclip/actions/workflows/ci.yml/badge.svg)](https://github.com/wndi1130-dot/refclip/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/Rust-Native%20Host%20%2B%20Zero--Dep%20Gallery-orange?logo=rust)
 ![Chrome MV3](https://img.shields.io/badge/Chrome%20%2F%20Edge-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-129%2F129%20Passing-4ade80)
+![Tests](https://img.shields.io/badge/Tests-194%2F194%20Passing-4ade80)
 ![Local-First](https://img.shields.io/badge/Cloud%20%2F%20Telemetry-Zero-ffd45e)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
@@ -49,7 +49,7 @@ Generated locally by `refgallery.exe` (**414 KiB**, zero third-party Cargo crate
 | **Native Host (`refclip-host.exe`)** | **2.40 MiB** (`2,514,944 B`) | Rust (`ureq` + `rustls`, LTO, stripped), 6-worker concurrent stdio multiplexer |
 | **Studio Gallery (`refgallery.exe`)** | **414 KiB** (`423,936 B`) | **0 external Cargo dependencies** (pure Rust `std`), PID-unique atomic HTML write |
 | **Local Range Server (`refserve.exe`)** | **344 KiB** (`352,256 B`) | **0 external Cargo dependencies**, loopback-only `127.0.0.1:5191`, HTTP `206` Range video seek |
-| **Automated Test Suite** | **129 / 129 passing** | `gallery` **99** (incl. 31-assertion live Chrome test) · `native` **24** (incl. 10-thread NTFS stress & `ffmpeg` HLS remux) · Extension JS **6** |
+| **Automated Test Suite** | **194 / 194 passing** | `gallery` **116** (incl. 31-assertion live Chrome test) · `native` **68** (incl. 10-thread NTFS stress & `ffmpeg` HLS remux) · Extension JS **10** |
 | **Multi-Process Safety** | **0 errors · 0 leftover `.tmp`** | `INDEX_RWLOCK` + `REBUILD_MUTEX` + Windows NTFS sharing-violation rename retry |
 | **Production Scale Verified** | **5,446 items · 329 videos** | Single self-contained HTML gallery rebuilt atomically in < 0.4 s |
 | **Cloud / Accounts / Telemetry** | **Zero** | 100% local SSD storage + strict HTTPS CDN host allowlist |
@@ -150,7 +150,7 @@ refclip/
 │   └── tests/integration.rs   # E2E HTTP/HLS remux, SSRF/traversal, 10-thread NTFS stress
 ├── gallery/                   # Zero-dependency Rust Studio Gallery (`refgallery`, `refserve`)
 │   ├── src/                   # Single-HTML Studio generator + HTTP 206 Range server
-│   └── tests/                 # 99 tests incl. live headless Chrome `browser_behavior.rs`
+│   └── tests/                 # 116 tests incl. live headless Chrome `browser_behavior.rs`
 ├── docs/                      # Architecture SVG & sanitized demo screenshots
 ├── install.ps1 / uninstall.ps1
 ├── refclip.config.example.json
@@ -164,11 +164,11 @@ refclip/
 ## Running Tests Locally
 
 ```powershell
-# 1. Extension JS syntax & unit tests (6/6)
+# 1. Extension JS syntax & unit tests (10/10)
 Get-ChildItem extension\src\*.js | ForEach-Object { node --check $_.FullName }
 node extension\tests\parsers.test.mjs
 
-# 2. Studio Gallery (99/99 — includes live headless Chrome test)
+# 2. Studio Gallery (116/116 — includes live headless Chrome test)
 Push-Location gallery
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -176,7 +176,7 @@ cargo test
 cargo build --release --bin refgallery --bin refserve
 Pop-Location
 
-# 3. Native Host (24/24 — includes 10-thread concurrent NTFS stress & ffmpeg HLS remux)
+# 3. Native Host (68/68 — includes 10-thread concurrent NTFS stress & ffmpeg HLS remux)
 Push-Location native
 $env:REFCLIP_REFGALLERY_BIN = (Resolve-Path ..\gallery\target\release\refgallery.exe)
 cargo fmt --check
