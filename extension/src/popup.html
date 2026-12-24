@@ -24,10 +24,12 @@
   </header>
 
   <section class="disconnect-box" id="disconnectBox" hidden>
-    <p class="err-title">Native Host 에 연결하지 못했습니다</p>
+    <p class="err-title" id="disconnectTitle">Native Host 에 연결하지 못했습니다</p>
     <p class="err-desc" id="disconnectReason"></p>
-    <p class="err-desc">내려받은 refclip 폴더에서 아래 명령을 실행해 주세요</p>
-    <code class="cmd">powershell -ExecutionPolicy Bypass -File .\install.ps1</code>
+    <div id="installHint">
+      <p class="err-desc">내려받은 refclip 폴더에서 아래 명령을 실행해 주세요</p>
+      <code class="cmd">powershell -ExecutionPolicy Bypass -File .\install.ps1</code>
+    </div>
   </section>
 
   <p class="feedback" id="actionFeedback" role="status" aria-live="polite"></p>
