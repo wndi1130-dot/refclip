@@ -75,7 +75,8 @@
     if (waiter) {
       clearTimeout(waiter.timer);
       hookWaiters.delete(event.data.reqId);
-      waiter.resolve(event.data.item || null);
+      // MAIN world(page-hook) 응답은 신뢰할 수 없다. 저장에 쓰기 전에 재검증한다.
+      waiter.resolve(Shared.sanitizeHookedItem(event.data.item));
     }
   }
   window.addEventListener("message", onWindowMessage);
@@ -731,11 +732,21 @@
 
     const probeEl = entry.element?.isConnected ? entry.element : null;
     let resolved = isRealPinId ? await lookupFromPageHook("pinterest", rawId, probeEl) : null;
+    // page-hook(Main world) 응답은 이미 onWindowMessage 에서 sanitize 되었으나,
+    // 같은 페이지 출처의 API 응답도 한 번 더 정규화한다.
+    if (resolved) {
+      resolved = {
+        ...resolved,
+        media: Shared.sanitizeHookedMedia(resolved.media),
+      };
+    }
 
     const hasVideoInResolved = resolved?.media?.some((m) => m.kind !== "photo");
     if (isRealPinId && (!resolved || (entry.isVideo && !hasVideoInResolved))) {
       const apiPin = await fetchPinterestPinApi(rawId);
-      if (apiPin && apiPin.media?.length > 0) resolved = apiPin;
+      if (apiPin && apiPin.media?.length > 0) {
+        resolved = { ...apiPin, media: Shared.sanitizeHookedMedia(apiPin.media) };
+      }
     }
 
     if (resolved && Array.isArray(resolved.media) && resolved.media.length > 0) {
@@ -869,7 +880,10 @@
         b.type = "button";
         b.className = act.primary ? "rc4-toast-btn rc4-primary" : "rc4-toast-btn";
         b.textContent = act.label;
-        b.addEventListener("click", () => act.onClick());
+        b.addEventListener("click", (e) => {
+          if (!e.isTrusted) return; // 합성 클릭(force 재저장 등) 차단
+          act.onClick();
+        });
         row.appendChild(b);
       }
       toastEl.appendChild(row);
@@ -1060,6 +1074,7 @@
         hintEl.addEventListener(
           "pointerdown",
           (e) => {
+            if (!e.isTrusted) return; // 스크립트로 만든 합성 클릭 차단
             if (e.button !== 0 || !hintEl.classList.contains("rc4-instant-btn")) return;
             e.preventDefault();
             e.stopPropagation();
@@ -1083,6 +1098,7 @@
         boxEl.addEventListener(
           "pointerdown",
           (e) => {
+            if (!e.isTrusted) return; // 스크립트로 만든 합성 클릭 차단
             if (e.button !== 0) return;
             if (e.target === hintEl && hintEl.classList.contains("rc4-instant-btn")) return;
             e.preventDefault();
@@ -1195,6 +1211,7 @@
     });
 
     dockSaveBtn.addEventListener("click", (e) => {
+      if (!e.isTrusted) return; // 스크립트 합성 클릭 차단
       e.stopPropagation();
       runBatchSave();
     });
@@ -1450,6 +1467,7 @@
       btn.dataset.rcState = savedSet.has(info.id) ? "saved" : "idle";
       btn.textContent = savedSet.has(info.id) ? "✓ 저장됨" : "+ X(미분류)";
       btn.addEventListener("click", async (e) => {
+        if (!e.isTrusted) return; // 스크립트 합성 클릭 차단
         e.preventDefault();
         e.stopPropagation();
         if (btn.dataset.rcState === "saving") return;
@@ -1548,6 +1566,7 @@
   }
   function onKeydown(e) {
     if (!pickerActive) return;
+    if (!e.isTrusted) return; // 스크립트로 만든 합성 키 입력 차단
     if (e.key === "Escape") {
       setPickerMode(false);
     } else if (e.key === "Enter" && selectedItems.size > 0) {

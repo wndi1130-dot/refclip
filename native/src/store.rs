@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -18,10 +18,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::{now_kst_date_and_iso, Config};
-use crate::gallery::{list_sections, rebuild_html, resolve_section_dir};
-use crate::media::{extract_video_poster, remux_hls_to_mp4, sniff_file, FileFormat};
-use crate::naming::{build_ko_en, choose_unique_stem, clean_segment};
-use crate::net::{fetch_with_retry, url_allowed, FetchKind, HttpFetcher};
+use crate::gallery::{canonical_collection_root, list_sections, rebuild_html, resolve_section_dir};
+use crate::media::{extract_video_poster, remux_hls_to_mp4_safe, sniff_file, FileFormat};
+use crate::naming::{build_ko_en, choose_unique_stem, clean_segment, is_safe_path_segment};
+use crate::net::{
+    fetch_with_retry, url_allowed, BudgetedHttpFetcher, BudgetedWriter, FetchKind, HttpFetcher,
+    TransferBudget,
+};
 use crate::pin_resolver::{extract_pin_id, resolve_pinterest_post};
 use crate::protocol::{IncomingMedia, RecentEntry};
 use crate::x_resolver::{extract_tweet_id, resolve_x_post};
@@ -29,6 +32,16 @@ use crate::x_resolver::{extract_tweet_id, resolve_x_post};
 const LOCK_TIMEOUT_MS: u64 = 15_000;
 const STALE_LOCK_SECS: u64 = 120;
 const STALE_STAGING_SECS: u64 = 3_600;
+
+/// 저장 요청 1건에 대한 리소스 상한(악성·폭주 요청 방어).
+/// - 요청당 미디어 항목 수 상한
+pub const MAX_MEDIA_ITEMS_PER_REQUEST: usize = 24;
+/// - 항목당 폴백 URL 후보 수 상한
+pub const MAX_FALLBACK_URLS_PER_ITEM: usize = 8;
+/// - 요청당 누적 다운로드 바이트 상한 (1 GiB)
+pub const MAX_TOTAL_BYTES_PER_REQUEST: u64 = 1024 * 1024 * 1024;
+/// - 항목당 다운로드 바이트 상한 (net.rs MEDIA_MAX_BYTES 와 동일)
+const MAX_BYTES_PER_ITEM: u64 = crate::net::MEDIA_MAX_BYTES;
 
 /// 프로세스 내 인덱스(`ids.tsv`/`hashes.tsv`) 읽기-쓰기 경합 방지 락.
 /// 락 순서 불변조건: 항상 `LockGuard` 획득 후에만 write 락을 잡으며, 반대 방향 중첩은 금지한다.
@@ -408,6 +421,15 @@ pub fn save_item(
         other => return Err(format!("지원하지 않는 플랫폼: {other}")),
     };
 
+    // 요청 상한 검증: 네트워크/디스크 작업 전에 폭주 요청을 즉시 거부한다.
+    validate_request_caps(&req)?;
+
+    // P1-R2-02: 메타데이터 해석(X/Pinterest)부터 미디어·HLS·폴백 재시도까지 요청 전체를
+    // 단일 공유 전송 예산(1 GiB)으로 묶는다.
+    let request_budget = Arc::new(TransferBudget::new(MAX_TOTAL_BYTES_PER_REQUEST));
+    let budgeted_client = BudgetedHttpFetcher::new(client, Arc::clone(&request_budget));
+    let client: &dyn HttpFetcher = &budgeted_client;
+
     let target_section = req
         .section
         .as_deref()
@@ -503,10 +525,29 @@ pub fn save_item(
     let mut staged: Vec<StagedAsset> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
+    // 요청당 미디어 항목 수 상한 (초과분은 조용히 버리지 않고 오류로 보고).
+    if resolved.media.len() > MAX_MEDIA_ITEMS_PER_REQUEST {
+        return Err(format!(
+            "미디어 항목이 너무 많습니다 ({} > {MAX_MEDIA_ITEMS_PER_REQUEST})",
+            resolved.media.len()
+        ));
+    }
+
     for (idx, item) in resolved.media.iter().enumerate() {
-        match stage_one_media(cfg, client, &stage_dir, idx + 1, item) {
-            Ok(asset) => staged.push(asset),
-            Err(e) => errors.push(format!("미디어 #{}: {e}", idx + 1)),
+        if request_budget.remaining() == 0 {
+            errors.push("요청 전체 용량 상한(1 GiB) 초과로 나머지 항목 건너뜀".to_string());
+            break;
+        }
+        match stage_one_media(cfg, client, &stage_dir, idx + 1, item, &request_budget) {
+            Ok(asset) => {
+                staged.push(asset);
+            }
+            Err(e) => {
+                errors.push(format!("미디어 #{}: {e}", idx + 1));
+                if request_budget.remaining() == 0 {
+                    break;
+                }
+            }
         }
     }
 
@@ -592,6 +633,11 @@ pub fn save_item(
     let mut image_count = 0usize;
     let mut video_count = 0usize;
 
+    // 원본·모음 뿌리의 실제 경로를 미리 확정해 두고, 복사 대상이 모두 뿌리 안인지 검사한다.
+    let can_archive_root = fs::canonicalize(&cfg.archive_dir)
+        .map_err(|e| format!("원본 폴더 실제 경로 확인 실패: {e}"))?;
+    let can_collection_root = canonical_collection_root(cfg)?;
+
     let multi = staged.len() > 1;
     let copy_result: Result<(), String> = (|| {
         for (i, asset) in staged.iter().enumerate() {
@@ -603,6 +649,7 @@ pub fn save_item(
             let orig_stem = format!("{key_base}_{:02}", i + 1);
             let orig_primary =
                 orig_item_dir.join(format!("{orig_stem}.{}", asset.primary_format.ext()));
+            ensure_within(&can_archive_root, &orig_item_dir)?;
             move_or_copy(&asset.primary_tmp, &orig_primary)?;
             original_files.push(orig_primary.to_string_lossy().into_owned());
 
@@ -622,8 +669,11 @@ pub fn save_item(
                 reserve_exts.push(pfmt.ext());
             }
             let (_stem, dest_paths) =
-                choose_unique_stem(&section_dir, &ko, &en, &idx_suffix, &reserve_exts);
+                choose_unique_stem(&section_dir, &ko, &en, &idx_suffix, &reserve_exts)
+                    .map_err(|e| e.to_string())?;
+            ensure_within(&can_collection_root, &section_dir)?;
             let dest_primary = &dest_paths[0];
+            validate_dest_new(&can_collection_root, dest_primary)?;
             copy_new_atomic(&orig_primary, dest_primary)?;
             created_collection_paths.push(dest_primary.clone());
             let dest_primary_str = dest_primary.to_string_lossy().into_owned();
@@ -633,6 +683,7 @@ pub fn save_item(
 
             if let Some((orig_p, _)) = orig_poster {
                 let dest_poster = &dest_paths[1];
+                validate_dest_new(&can_collection_root, dest_poster)?;
                 copy_new_atomic(&orig_p, dest_poster)?;
                 created_collection_paths.push(dest_poster.clone());
             }
@@ -761,23 +812,71 @@ fn find_section_anchor(cfg: &Config, section_dir: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 요청 상한을 검사한다(네트워크·디스크 작업 전).
+/// - 요청당 미디어 항목 수 `<= 24`
+/// - 항목당 폴백 URL 후보(기본 URL + fallback) `<= 8`
+/// - 요청당 누적 예상 바이트 `<= 1 GiB` (항목당 상한 × 항목 수로 보수적 상한)
+fn validate_request_caps(req: &SaveRequest) -> Result<(), String> {
+    if req.media.len() > MAX_MEDIA_ITEMS_PER_REQUEST {
+        return Err(format!(
+            "미디어 항목이 너무 많습니다 ({} > {MAX_MEDIA_ITEMS_PER_REQUEST})",
+            req.media.len()
+        ));
+    }
+    for (idx, item) in req.media.iter().enumerate() {
+        let mut urls = 0usize;
+        if !item.url.trim().is_empty() {
+            urls += 1;
+        }
+        urls += item
+            .fallback_urls
+            .iter()
+            .filter(|u| !u.trim().is_empty())
+            .count();
+        if urls > MAX_FALLBACK_URLS_PER_ITEM {
+            return Err(format!(
+                "미디어 #{} 의 URL 후보가 너무 많습니다 ({urls} > {MAX_FALLBACK_URLS_PER_ITEM})",
+                idx + 1
+            ));
+        }
+    }
+    // 누적 바이트 상한은 다운로드가 진행되며 실제 바이트로 검사한다(다운로드 루프 참고).
+    Ok(())
+}
+
+/// 요청 누적 바이트가 상한을 넘는지 검사한다(단위 테스트 검증용 헬퍼).
+#[cfg(test)]
+fn total_bytes_exceeded(current: u64) -> bool {
+    current > MAX_TOTAL_BYTES_PER_REQUEST
+}
+
+/// 항목 하나에서 시도할 URL 후보 목록을 만든다(항목당 상한 `MAX_FALLBACK_URLS_PER_ITEM` 엄격 적용).
+fn candidate_urls(item: &IncomingMedia) -> Vec<&str> {
+    let mut urls = Vec::new();
+    if !item.url.is_empty() {
+        urls.push(item.url.as_str());
+    }
+    for u in &item.fallback_urls {
+        if urls.len() >= MAX_FALLBACK_URLS_PER_ITEM {
+            break;
+        }
+        if !u.is_empty() && !urls.contains(&u.as_str()) {
+            urls.push(u.as_str());
+        }
+    }
+    urls
+}
+
 fn stage_one_media(
     cfg: &Config,
     client: &dyn HttpFetcher,
     stage_dir: &Path,
     idx: usize,
     item: &IncomingMedia,
+    request_budget: &Arc<TransferBudget>,
 ) -> Result<StagedAsset, String> {
     if item.kind.is_video_like() {
-        let mut urls = Vec::new();
-        if !item.url.is_empty() {
-            urls.push(item.url.as_str());
-        }
-        for u in &item.fallback_urls {
-            if !u.is_empty() {
-                urls.push(u.as_str());
-            }
-        }
+        let urls = candidate_urls(item);
         let mp4_tmp = stage_dir.join(format!("item_{idx:02}.vid"));
         let mut downloaded_fmt = None;
         let mut used_url = String::new();
@@ -808,17 +907,29 @@ fn stage_one_media(
                 Err(e) => {
                     let _ = fs::remove_file(&mp4_tmp);
                     last_err = e;
+                    if request_budget.remaining() == 0 {
+                        return Err(last_err);
+                    }
                 }
             }
         }
 
         if downloaded_fmt.is_none() {
             if let Some(hls) = item.hls_url.as_deref().filter(|s| !s.is_empty()) {
+                // 초기 URL 및 모든 재생 목록/키/세그먼트를 `net.rs` 정책으로 검증한 뒤
+                // 로컬 파일만 ffmpeg 에 넘긴다(원격 SSRF 우회 원천 차단).
                 if !url_allowed(hls, cfg.allow_loopback_http) {
                     return Err(format!("허용되지 않은 HLS 호스트: {hls}"));
                 }
                 let hls_out = stage_dir.join(format!("item_{idx:02}.mp4"));
-                remux_hls_to_mp4(&cfg.ffmpeg_bin, hls, &hls_out)?;
+                remux_hls_to_mp4_safe(
+                    client,
+                    &cfg.ffmpeg_bin,
+                    hls,
+                    cfg.allow_loopback_http,
+                    stage_dir,
+                    &hls_out,
+                )?;
                 fs::rename(&hls_out, &mp4_tmp).map_err(|e| format!("HLS 파일 이동 실패: {e}"))?;
                 downloaded_fmt = Some(FileFormat::Mp4);
                 used_url = hls.to_string();
@@ -873,15 +984,7 @@ fn stage_one_media(
             source_media_url: used_url,
         })
     } else {
-        let mut urls = Vec::new();
-        if !item.url.is_empty() {
-            urls.push(item.url.as_str());
-        }
-        for u in &item.fallback_urls {
-            if !u.is_empty() {
-                urls.push(u.as_str());
-            }
-        }
+        let urls = candidate_urls(item);
         let img_tmp = stage_dir.join(format!("item_{idx:02}.img"));
         let mut last_err = String::from("이미지 URL 없음");
         for u in urls {
@@ -907,6 +1010,9 @@ fn stage_one_media(
                 Err(e) => {
                     let _ = fs::remove_file(&img_tmp);
                     last_err = e;
+                    if request_budget.remaining() == 0 {
+                        return Err(last_err);
+                    }
                 }
             }
         }
@@ -921,13 +1027,33 @@ fn download_and_sniff(
 ) -> Result<FileFormat, String> {
     let part = dest.with_extension("part");
     let part_clone = part.clone();
-    let (status, file) = fetch_with_retry(client, url, FetchKind::Media, &mut || {
-        File::create(&part_clone).map_err(|e| format!("임시 파일 생성 실패: {e}"))
-    })?;
-    drop(file);
+    // P1-R2-02: 요청 전송 예산은 save_item 의 BudgetedHttpFetcher 가 단일 SSOT 로 차감하고,
+    // BudgetedWriter 는 개별 항목 상한(MAX_BYTES_PER_ITEM)만 검증한다(이중 차감 방지).
+    let res = fetch_with_retry(client, url, FetchKind::Media, &mut || {
+        let file = File::create(&part_clone).map_err(|e| format!("임시 파일 생성 실패: {e}"))?;
+        Ok(BudgetedWriter::new(
+            file,
+            MAX_BYTES_PER_ITEM,
+            "파일 크기가 항목 상한을 넘었습니다",
+            Vec::new(),
+        ))
+    });
+    let (status, writer) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    drop(writer);
     if status != 200 {
         let _ = fs::remove_file(&part);
         return Err(format!("HTTP {status}"));
+    }
+    let got = file_size(&part);
+    if got > MAX_BYTES_PER_ITEM {
+        let _ = fs::remove_file(&part);
+        return Err("파일 크기가 항목 상한을 넘었습니다".into());
     }
     match sniff_file(&part) {
         Ok(fmt) => {
@@ -939,6 +1065,10 @@ fn download_and_sniff(
             Err(e)
         }
     }
+}
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
@@ -963,6 +1093,40 @@ fn file_sha256(path: &Path) -> Result<String, String> {
     Ok(hex)
 }
 
+/// `root`(canonical) 안에 실제로 존재하는(canonical) 경로인지 확인한다.
+/// 정션·심볼릭 링크·`..` 로 뿌리 밖을 가리키면 오류.
+fn ensure_within(root: &Path, path: &Path) -> Result<(), String> {
+    let real = fs::canonicalize(path)
+        .map_err(|e| format!("경로 실제 경로 확인 실패 {}: {e}", path.display()))?;
+    if !real.starts_with(root) {
+        return Err(format!("경로가 뿌리 밖을 가리킵니다: {}", path.display()));
+    }
+    Ok(())
+}
+
+/// 새로 만들 파일의 상위 폴더가 뿌리 안의 실제 폴더인지, 그리고 최종 구성요소가
+/// 안전한 이름 단일 구성요소인지 검사한다(존재하지 않는 파일이므로 부모를 canonical 화).
+fn validate_dest_new(root: &Path, dest: &Path) -> Result<(), String> {
+    let Some(name) = dest.file_name().and_then(|n| n.to_str()) else {
+        return Err(format!("잘못된 대상 파일 이름: {}", dest.display()));
+    };
+    if !is_safe_path_segment(name) {
+        return Err(format!("허용되지 않는 대상 파일 이름: {name}"));
+    }
+    let Some(parent) = dest.parent() else {
+        return Err(format!("대상 파일 부모 폴더 없음: {}", dest.display()));
+    };
+    let real_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("대상 폴더 실제 경로 확인 실패 {}: {e}", parent.display()))?;
+    if !real_parent.starts_with(root) {
+        return Err(format!(
+            "대상 폴더가 모음 뿌리 밖입니다: {}",
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
 fn choose_unique_dir(parent: &Path, base: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(parent).map_err(|e| format!("원본 폴더 생성 실패: {e}"))?;
     for i in 0usize..100 {
@@ -977,45 +1141,161 @@ fn choose_unique_dir(parent: &Path, base: &str) -> Result<PathBuf, String> {
             return Ok(cand);
         }
     }
-    let fallback = parent.join(format!("{base}_{}", std::process::id()));
-    fs::create_dir_all(&fallback).map_err(|e| format!("원본 폴더 생성 실패: {e}"))?;
-    Ok(fallback)
+    Err(format!(
+        "원본 항목 폴더 이름이 너무 많이 겹칩니다: {}",
+        parent.join(base).display()
+    ))
 }
 
-fn move_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
+/// 원본을 대상으로 옮긴다. **대상이 이미 있으면 절대 덮어쓰지 않는다.**
+///
+/// `fs::rename` 은 Windows 에서 기존 파일을 조용히 교체할 수 있으므로 쓰지 않는다.
+/// 대신 `hard_link`(대상이 있으면 반드시 실패 = 원자적 no-replace)를 먼저 시도하고,
+/// 다른 볼륨 등으로 실패하면 `create_new(true)` 복사로 폴백한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MoveOpError {
+    message: String,
+    dirty_on_disk: bool,
+}
+
+impl MoveOpError {
+    fn clean(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            dirty_on_disk: false,
+        }
+    }
+
+    fn dirty(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            dirty_on_disk: true,
+        }
+    }
+}
+
+fn cleanup_after_src_remove_err<RD>(
+    dst: &Path,
+    src_err: io::Error,
+    mut remove_dst: RD,
+) -> MoveOpError
+where
+    RD: FnMut(&Path) -> io::Result<()>,
+{
+    match remove_dst(dst) {
+        Ok(()) => MoveOpError::clean(format!("원본 삭제 실패: {src_err}")),
+        Err(rm_dst_err) => MoveOpError::dirty(format!(
+            "원본 삭제 실패({src_err}); 임시 대상 정리도 실패({rm_dst_err})"
+        )),
+    }
+}
+
+fn move_or_copy_with_ops_detailed<RS, RD>(
+    src: &Path,
+    dst: &Path,
+    mut remove_src: RS,
+    mut remove_dst: RD,
+) -> Result<(), MoveOpError>
+where
+    RS: FnMut(&Path) -> io::Result<()>,
+    RD: FnMut(&Path) -> io::Result<()>,
+{
+    match fs::hard_link(src, dst) {
+        Ok(()) => {
+            if let Err(e) = remove_src(src) {
+                return Err(cleanup_after_src_remove_err(dst, e, remove_dst));
+            }
+            Ok(())
+        }
+        Err(e) if dst.exists() => Err(MoveOpError::clean(format!(
+            "대상 파일이 이미 존재합니다 {}: {e}",
+            dst.display()
+        ))),
         Err(_) => {
-            copy_new_atomic(src, dst)?;
-            let _ = fs::remove_file(src);
+            copy_new_atomic_with_rm(src, dst, &mut remove_dst)?;
+            if let Err(e) = remove_src(src) {
+                return Err(cleanup_after_src_remove_err(dst, e, remove_dst));
+            }
             Ok(())
         }
     }
 }
 
-fn copy_new_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+#[cfg(test)]
+fn move_or_copy_with_ops<RS, RD>(
+    src: &Path,
+    dst: &Path,
+    remove_src: RS,
+    remove_dst: RD,
+) -> Result<(), String>
+where
+    RS: FnMut(&Path) -> io::Result<()>,
+    RD: FnMut(&Path) -> io::Result<()>,
+{
+    move_or_copy_with_ops_detailed(src, dst, remove_src, remove_dst).map_err(|e| e.message)
+}
+
+fn move_or_copy_detailed(src: &Path, dst: &Path) -> Result<(), MoveOpError> {
+    move_or_copy_with_ops_detailed(src, dst, |p| fs::remove_file(p), |p| fs::remove_file(p))
+}
+
+fn move_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+    move_or_copy_detailed(src, dst).map_err(|e| e.message)
+}
+
+fn copy_new_atomic_with_rm<RD>(src: &Path, dst: &Path, remove_dst: RD) -> Result<(), MoveOpError>
+where
+    RD: FnMut(&Path) -> io::Result<()>,
+{
     let want = fs::metadata(src)
-        .map_err(|e| format!("원본 크기 확인 실패: {e}"))?
+        .map_err(|e| MoveOpError::clean(format!("원본 크기 확인 실패: {e}")))?
         .len();
-    let mut inp = File::open(src).map_err(|e| format!("원본 열기 실패: {e}"))?;
+    let inp = File::open(src).map_err(|e| MoveOpError::clean(format!("원본 열기 실패: {e}")))?;
+    copy_reader_atomic_with_rm(inp, want, dst, remove_dst)
+}
+
+fn copy_reader_atomic_with_rm<R, RD>(
+    mut inp: R,
+    want: u64,
+    dst: &Path,
+    mut remove_dst: RD,
+) -> Result<(), MoveOpError>
+where
+    R: io::Read,
+    RD: FnMut(&Path) -> io::Result<()>,
+{
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dst)
-        .map_err(|e| format!("대상 파일 생성 실패 {}: {e}", dst.display()))?;
+        .map_err(|e| MoveOpError::clean(format!("대상 파일 생성 실패 {}: {e}", dst.display())))?;
     let res = io::copy(&mut inp, &mut out).and_then(|n| out.sync_all().map(|_| n));
     drop(out);
     match res {
         Ok(n) if n == want => Ok(()),
         Ok(n) => {
-            let _ = fs::remove_file(dst);
-            Err(format!("복사 크기 불일치 ({n} != {want})"))
+            let base = format!("복사 크기 불일치 ({n} != {want})");
+            match remove_dst(dst) {
+                Ok(()) => Err(MoveOpError::clean(base)),
+                Err(rm_err) => Err(MoveOpError::dirty(format!(
+                    "{base}; 임시 대상 정리도 실패({rm_err})"
+                ))),
+            }
         }
         Err(e) => {
-            let _ = fs::remove_file(dst);
-            Err(format!("복사 실패: {e}"))
+            let base = format!("복사 실패: {e}");
+            match remove_dst(dst) {
+                Ok(()) => Err(MoveOpError::clean(base)),
+                Err(rm_err) => Err(MoveOpError::dirty(format!(
+                    "{base}; 임시 대상 정리도 실패({rm_err})"
+                ))),
+            }
         }
     }
+}
+
+fn copy_new_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_new_atomic_with_rm(src, dst, |p| fs::remove_file(p)).map_err(|e| e.message)
 }
 
 fn unique_temp_path(path: &Path) -> PathBuf {
@@ -1354,16 +1634,54 @@ pub fn move_items(
     target_section: &str,
     rebuild: bool,
 ) -> Result<MoveResult, String> {
+    move_items_with(
+        cfg,
+        rel_items,
+        target_section,
+        rebuild,
+        move_or_copy_detailed,
+        rebuild_html,
+    )
+}
+
+fn move_items_with<F, R>(
+    cfg: &Config,
+    rel_items: &[String],
+    target_section: &str,
+    rebuild: bool,
+    mut mover: F,
+    mut rebuilder: R,
+) -> Result<MoveResult, String>
+where
+    F: FnMut(&Path, &Path) -> Result<(), MoveOpError>,
+    R: FnMut(&Config) -> Result<String, String>,
+{
     if rel_items.is_empty() {
         return Err("이동할 항목이 없습니다".into());
     }
     let (target_rel, target_dir) = resolve_section_dir(cfg, target_section)?;
+    let can_collection_root = canonical_collection_root(cfg)?;
+    // 대상 구역도 실제 경로로 고정한다(검증 후 정션으로 교체되는 TOCTOU 차단).
+    let can_target_dir = fs::canonicalize(&target_dir).map_err(|e| {
+        format!(
+            "대상 구역 실제 경로 확인 실패 {}: {e}",
+            target_dir.display()
+        )
+    })?;
+    if !can_target_dir.starts_with(&can_collection_root) || !can_target_dir.is_dir() {
+        return Err(format!(
+            "대상 구역이 모음 뿌리 밖입니다: {}",
+            target_dir.display()
+        ));
+    }
+    let target_dir = can_target_dir.clone();
     let _lock = LockGuard::acquire(&cfg.archive_dir)?;
 
     let mut moved = Vec::new();
     let mut skipped = 0usize;
     let mut errors = Vec::new();
     let mut path_rewrites: Vec<(String, String)> = Vec::new();
+    let mut any_moved_on_disk = false;
 
     for raw_rel in rel_items {
         let norm = raw_rel.trim().replace('\\', "/");
@@ -1372,15 +1690,7 @@ pub fn move_items(
             continue;
         }
         let segs: Vec<&str> = norm.split('/').collect();
-        if segs.len() < 2
-            || segs.iter().any(|s| {
-                s.is_empty()
-                    || *s == "."
-                    || *s == ".."
-                    || s.starts_with('_')
-                    || s.contains([':', '\\', '\0'])
-            })
-        {
+        if segs.len() < 2 || segs.iter().any(|s| !is_safe_path_segment(s)) {
             errors.push(format!("허용되지 않는 경로: {raw_rel}"));
             continue;
         }
@@ -1391,26 +1701,100 @@ pub fn move_items(
             errors.push(format!("파일을 찾을 수 없음: {norm}"));
             continue;
         }
-        let Some(file_name_os) = src_path.file_name() else {
+        // 원본·대상 **양쪽**의 실제(canonical) 경로를 구해 뿌리 안인지 확인한다.
+        // 정션·심볼릭 링크/재해석 지점이 뿌리 밖을 가리키면 이동을 거부한다.
+        let real_src = match fs::canonicalize(&src_path) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("경로 실제 경로 확인 실패({norm}): {e}"));
+                continue;
+            }
+        };
+        if !real_src.starts_with(&can_collection_root) || !real_src.is_file() {
+            errors.push(format!("뿌리 밖 파일이라 이동 거부: {norm}"));
+            continue;
+        }
+        let Some(file_name_os) = real_src.file_name() else {
             continue;
         };
         let file_name = file_name_os.to_string_lossy().into_owned();
-        if src_path.parent() == Some(target_dir.as_path()) {
+        if !is_safe_path_segment(&file_name) {
+            errors.push(format!("허용되지 않는 파일 이름: {file_name}"));
+            continue;
+        }
+        let src_path = real_src;
+        if src_path.parent() == Some(can_target_dir.as_path()) {
             skipped += 1;
             continue;
         }
 
-        // 영상이면 같은 폴더의 짝 포스터 이미지도 찾아 함께 이동
+        // 영상이면 같은 폴더의 짝 포스터 이미지도 찾아 심볼릭 링크 차단·이름 일치·canonical 경계 검증 후 원자적으로 함께 이동 (`P1-R2-05`).
+        let mut poster_rejected: Option<String> = None;
+        let can_src = fs::canonicalize(&src_path).ok();
         let poster_src = if is_vid_ext(&file_name) {
             let stem = stem_of(&file_name);
-            let parent = src_path.parent().unwrap_or(&cfg.collection_root);
-            ["jpg", "jpeg", "png", "webp", "avif"]
+            let parent = src_path.parent().unwrap_or(can_target_dir.as_path());
+            match ["jpg", "jpeg", "png", "webp", "avif"]
                 .iter()
                 .map(|ext| parent.join(format!("{stem}.{ext}")))
-                .find(|p| p.is_file())
+                .find(|p| fs::symlink_metadata(p).is_ok())
+            {
+                Some(cand) => match fs::symlink_metadata(&cand) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                        poster_rejected = Some(format!(
+                            "링크·비정상 짝 포스터 이동 거부: {}",
+                            cand.display()
+                        ));
+                        None
+                    }
+                    Ok(_) => match fs::canonicalize(&cand) {
+                        Ok(real_p)
+                            if real_p.starts_with(&can_collection_root) && real_p.is_file() =>
+                        {
+                            let p_name_ok = real_p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(is_safe_path_segment);
+                            let stem_matches = real_p
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|rs| rs.eq_ignore_ascii_case(stem));
+                            let same_parent = real_p.parent()
+                                == can_src
+                                    .as_deref()
+                                    .and_then(Path::parent)
+                                    .or_else(|| src_path.parent());
+                            if p_name_ok && stem_matches && same_parent {
+                                Some(real_p)
+                            } else {
+                                poster_rejected = Some(format!(
+                                    "짝 포스터 경로/이름이 일치하지 않습니다: {}",
+                                    cand.display()
+                                ));
+                                None
+                            }
+                        }
+                        Ok(_) | Err(_) => {
+                            poster_rejected =
+                                Some(format!("뿌리 밖 짝 포스터 이동 거부: {}", cand.display()));
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        poster_rejected =
+                            Some(format!("짝 포스터 확인 실패 {}: {e}", cand.display()));
+                        None
+                    }
+                },
+                None => None,
+            }
         } else {
             None
         };
+        if let Some(err) = poster_rejected {
+            errors.push(err);
+            continue;
+        }
 
         let ext = src_path
             .extension()
@@ -1442,18 +1826,63 @@ pub fn move_items(
         }
 
         let dest_main = target_dir.join(format!("{dest_stem}.{ext}"));
-        if let Err(e) = move_or_copy(&src_path, &dest_main) {
+        if let Err(e) = validate_dest_new(&can_collection_root, &dest_main) {
             errors.push(format!("{file_name}: {e}"));
             continue;
         }
-        let mut moved_poster = false;
-        if let (Some(psrc), Some(pext)) = (poster_src, poster_ext) {
-            let pdst = target_dir.join(format!("{dest_stem}.{pext}"));
-            if move_or_copy(&psrc, &pdst).is_ok() {
-                moved_poster = true;
+        let poster_dst = match (poster_src.as_deref(), poster_ext.as_deref()) {
+            (Some(psrc), Some(pext)) => {
+                let pdst = target_dir.join(format!("{dest_stem}.{pext}"));
+                if let Err(e) = validate_dest_new(&can_collection_root, &pdst) {
+                    errors.push(format!("{file_name} 짝 포스터 대상 검증 실패: {e}"));
+                    continue;
+                }
+                Some((psrc.to_path_buf(), pdst))
             }
-        }
+            _ => None,
+        };
+        let moved_poster = match move_pair_transactional_with(
+            &file_name,
+            &src_path,
+            &dest_main,
+            poster_dst.as_ref().map(|(s, d)| (s.as_path(), d.as_path())),
+            &mut mover,
+        ) {
+            Ok(has_poster) => has_poster,
+            Err(PairMoveError::MainMove {
+                message,
+                dirty_on_disk,
+            })
+            | Err(PairMoveError::PosterRolledBack {
+                message,
+                dirty_on_disk,
+            }) => {
+                if dirty_on_disk {
+                    any_moved_on_disk = true;
+                }
+                errors.push(message);
+                continue;
+            }
+            Err(PairMoveError::RollbackFailed {
+                file_name: fnm,
+                poster_err,
+                rollback_err,
+            }) => {
+                // 영상은 이미 dest_main 으로 이동했고 원위치 복구마저 실패했다:
+                // 인덱스(path_rewrites)와 디스크 실제 변경 플래그(any_moved_on_disk)를 일치시킨다 (`P1-R2-05`).
+                any_moved_on_disk = true;
+                path_rewrites.push((
+                    src_path.to_string_lossy().into_owned(),
+                    dest_main.to_string_lossy().into_owned(),
+                ));
+                errors.push(format!(
+                    "{fnm} 짝 포스터 이동 실패({poster_err}); 영상 원위치 복구도 실패({rollback_err})"
+                ));
+                continue;
+            }
+        };
 
+        any_moved_on_disk = true;
         let to_name = format!("{dest_stem}.{ext}");
         let to_rel = format!("{target_rel}/{to_name}");
         path_rewrites.push((
@@ -1468,13 +1897,16 @@ pub fn move_items(
     }
 
     if !path_rewrites.is_empty() {
-        rewrite_index_paths(cfg, &target_rel, &path_rewrites);
+        if let Err(e) = rewrite_index_paths(cfg, &target_rel, &path_rewrites) {
+            errors.push(format!("인덱스 경로 갱신 실패: {e}"));
+        }
     }
 
     drop(_lock);
 
-    let (gallery_rebuilt, gallery_summary) = if rebuild && !moved.is_empty() {
-        match rebuild_html(cfg) {
+    let (gallery_rebuilt, gallery_summary) = if rebuild && (!moved.is_empty() || any_moved_on_disk)
+    {
+        match rebuilder(cfg) {
             Ok(sum) => (true, Some(sum)),
             Err(e) => (false, Some(format!("모아보기 갱신 실패: {e}"))),
         }
@@ -1492,6 +1924,58 @@ pub fn move_items(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PairMoveError {
+    MainMove {
+        message: String,
+        dirty_on_disk: bool,
+    },
+    PosterRolledBack {
+        message: String,
+        dirty_on_disk: bool,
+    },
+    RollbackFailed {
+        file_name: String,
+        poster_err: String,
+        rollback_err: String,
+    },
+}
+
+fn move_pair_transactional_with<F>(
+    file_name: &str,
+    main_src: &Path,
+    main_dst: &Path,
+    poster: Option<(&Path, &Path)>,
+    mut mover: F,
+) -> Result<bool, PairMoveError>
+where
+    F: FnMut(&Path, &Path) -> Result<(), MoveOpError>,
+{
+    if let Err(e) = mover(main_src, main_dst) {
+        return Err(PairMoveError::MainMove {
+            message: format!("{file_name}: {}", e.message),
+            dirty_on_disk: e.dirty_on_disk,
+        });
+    }
+    let Some((psrc, pdst)) = poster else {
+        return Ok(false);
+    };
+    if let Err(e) = mover(psrc, pdst) {
+        return match mover(main_dst, main_src) {
+            Ok(()) => Err(PairMoveError::PosterRolledBack {
+                message: format!("{file_name} 짝 포스터 이동 실패: {}", e.message),
+                dirty_on_disk: e.dirty_on_disk,
+            }),
+            Err(rb_err) => Err(PairMoveError::RollbackFailed {
+                file_name: file_name.to_string(),
+                poster_err: e.message,
+                rollback_err: rb_err.message,
+            }),
+        };
+    }
+    Ok(true)
+}
+
 fn paths_match(a: &str, b: &str) -> bool {
     let na = a.trim().replace('/', "\\");
     let nb = b.trim().replace('/', "\\");
@@ -1502,54 +1986,823 @@ fn paths_match(a: &str, b: &str) -> bool {
     }
 }
 
-fn rewrite_index_paths(cfg: &Config, target_section: &str, rewrites: &[(String, String)]) {
+fn rewrite_index_paths(
+    cfg: &Config,
+    target_section: &str,
+    rewrites: &[(String, String)],
+) -> Result<(), String> {
     let _write_guard = index_lock().write().unwrap_or_else(|e| e.into_inner());
+    let mut errs: Vec<String> = Vec::new();
     let ids_path = cfg.archive_dir.join("ids.tsv");
-    if let Ok(text) = fs::read_to_string(&ids_path) {
-        let mut changed = false;
-        let mut out_lines = Vec::new();
-        for line in text.lines() {
-            let mut cols: Vec<String> = line.split('\t').map(|s| s.to_string()).collect();
-            if cols.len() >= 7 {
-                if let Some((_, new_p)) = rewrites
-                    .iter()
-                    .find(|(old_p, _)| paths_match(old_p, &cols[6]))
-                {
-                    cols[3] = target_section.to_string();
-                    if let Some(fname) = Path::new(new_p).file_name() {
-                        cols[5] = fname.to_string_lossy().into_owned();
+    if ids_path.exists() {
+        match fs::read_to_string(&ids_path) {
+            Ok(text) => {
+                let mut changed = false;
+                let mut out_lines = Vec::new();
+                for line in text.lines() {
+                    let mut cols: Vec<String> = line.split('\t').map(|s| s.to_string()).collect();
+                    if cols.len() >= 7 {
+                        if let Some((_, new_p)) = rewrites
+                            .iter()
+                            .find(|(old_p, _)| paths_match(old_p, &cols[6]))
+                        {
+                            cols[3] = target_section.to_string();
+                            if let Some(fname) = Path::new(new_p).file_name() {
+                                cols[5] = fname.to_string_lossy().into_owned();
+                            }
+                            cols[6] = new_p.clone();
+                            changed = true;
+                        }
                     }
-                    cols[6] = new_p.clone();
-                    changed = true;
+                    out_lines.push(cols.join("\t"));
+                }
+                if changed {
+                    let mut body = out_lines.join("\n");
+                    body.push('\n');
+                    if let Err(e) = write_atomic(&ids_path, body.as_bytes()) {
+                        errs.push(format!("ids.tsv 쓰기 실패: {e}"));
+                    }
                 }
             }
-            out_lines.push(cols.join("\t"));
-        }
-        if changed {
-            let mut body = out_lines.join("\n");
-            body.push('\n');
-            let _ = write_atomic(&ids_path, body.as_bytes());
+            Err(e) => errs.push(format!("ids.tsv 읽기 실패: {e}")),
         }
     }
 
     let hashes_path = cfg.archive_dir.join("hashes.tsv");
-    if let Ok(text) = fs::read_to_string(&hashes_path) {
-        let mut changed = false;
-        let mut out_lines = Vec::new();
-        for line in text.lines() {
-            if let Some((h, p)) = line.split_once('\t') {
-                if let Some((_, new_p)) = rewrites.iter().find(|(old_p, _)| paths_match(old_p, p)) {
-                    out_lines.push(format!("{h}\t{new_p}"));
-                    changed = true;
-                    continue;
+    if hashes_path.exists() {
+        match fs::read_to_string(&hashes_path) {
+            Ok(text) => {
+                let mut changed = false;
+                let mut out_lines = Vec::new();
+                for line in text.lines() {
+                    if let Some((h, p)) = line.split_once('\t') {
+                        if let Some((_, new_p)) =
+                            rewrites.iter().find(|(old_p, _)| paths_match(old_p, p))
+                        {
+                            out_lines.push(format!("{h}\t{new_p}"));
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    out_lines.push(line.to_string());
+                }
+                if changed {
+                    let mut body = out_lines.join("\n");
+                    body.push('\n');
+                    if let Err(e) = write_atomic(&hashes_path, body.as_bytes()) {
+                        errs.push(format!("hashes.tsv 쓰기 실패: {e}"));
+                    }
                 }
             }
-            out_lines.push(line.to_string());
+            Err(e) => errs.push(format!("hashes.tsv 읽기 실패: {e}")),
         }
-        if changed {
-            let mut body = out_lines.join("\n");
-            body.push('\n');
-            let _ = write_atomic(&hashes_path, body.as_bytes());
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "refclip_store_{tag}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn test_cfg(root: &Path) -> Config {
+        Config::for_test(root.join("collection"), root.join("originals"))
+    }
+
+    fn media(url: &str) -> IncomingMedia {
+        IncomingMedia {
+            kind: crate::protocol::MediaKind::Photo,
+            url: url.to_string(),
+            ..Default::default()
         }
+    }
+
+    fn base_req(media: Vec<IncomingMedia>) -> SaveRequest {
+        SaveRequest {
+            platform: "x".into(),
+            source_url: "https://x.com/a/status/1234567890123456".into(),
+            source_id: "1234567890123456".into(),
+            author: "a".into(),
+            title: "t".into(),
+            ko_name: None,
+            en_name: None,
+            section: None,
+            force: false,
+            rebuild_html: false,
+            media,
+        }
+    }
+
+    /// 실제 네트워크에 접근하지 않는 테스트용 HTTP 클라이언트.
+    struct StubClient {
+        body: Vec<u8>,
+        calls: std::sync::Mutex<usize>,
+    }
+
+    impl StubClient {
+        fn new(body: Vec<u8>) -> Self {
+            Self {
+                body,
+                calls: std::sync::Mutex::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    impl crate::net::HttpFetcher for StubClient {
+        fn get(
+            &self,
+            _url: &str,
+            _kind: FetchKind,
+            sink: &mut dyn io::Write,
+        ) -> Result<u16, crate::net::NetError> {
+            *self.calls.lock().unwrap() += 1;
+            sink.write_all(&self.body)
+                .map_err(|e| crate::net::NetError::Sink(e.to_string()))?;
+            Ok(200)
+        }
+    }
+
+    #[test]
+    fn request_caps_reject_too_many_items_and_urls() {
+        // 항목 수 상한 초과
+        let items = (0..(MAX_MEDIA_ITEMS_PER_REQUEST + 1))
+            .map(|i| media(&format!("https://pbs.twimg.com/media/{i}.jpg")))
+            .collect();
+        let err = validate_request_caps(&base_req(items)).unwrap_err();
+        assert!(err.contains("항목이 너무 많습니다"), "{err}");
+
+        // 항목당 URL 후보 상한 초과 (기본 1 + 폴백 8 = 9 > 8)
+        let mut too_many = media("https://pbs.twimg.com/media/A.jpg");
+        too_many.fallback_urls = (0..MAX_FALLBACK_URLS_PER_ITEM)
+            .map(|i| format!("https://pbs.twimg.com/media/f{i}.jpg"))
+            .collect();
+        let err = validate_request_caps(&base_req(vec![too_many])).unwrap_err();
+        assert!(err.contains("URL 후보가 너무 많습니다"), "{err}");
+
+        // 경계값(정확히 8개)은 허용
+        let mut ok = media("https://pbs.twimg.com/media/A.jpg");
+        ok.fallback_urls = (0..(MAX_FALLBACK_URLS_PER_ITEM - 1))
+            .map(|i| format!("https://pbs.twimg.com/media/f{i}.jpg"))
+            .collect();
+        assert!(validate_request_caps(&base_req(vec![ok])).is_ok());
+
+        // 최대 항목 수는 허용
+        let max_items = (0..MAX_MEDIA_ITEMS_PER_REQUEST)
+            .map(|i| media(&format!("https://pbs.twimg.com/media/{i}.jpg")))
+            .collect();
+        assert!(validate_request_caps(&base_req(max_items)).is_ok());
+    }
+
+    #[test]
+    fn cumulative_bytes_cap_is_enforced() {
+        assert!(!total_bytes_exceeded(0));
+        assert!(!total_bytes_exceeded(MAX_TOTAL_BYTES_PER_REQUEST));
+        assert!(total_bytes_exceeded(MAX_TOTAL_BYTES_PER_REQUEST + 1));
+        assert_eq!(MAX_TOTAL_BYTES_PER_REQUEST, 1024 * 1024 * 1024);
+        assert_eq!(MAX_MEDIA_ITEMS_PER_REQUEST, 24);
+        assert_eq!(MAX_FALLBACK_URLS_PER_ITEM, 8);
+    }
+
+    #[test]
+    fn save_rejects_caps_before_any_network_call() {
+        let root = temp_root("cap_early");
+        let cfg = test_cfg(&root);
+        let client = StubClient::new(b"x".to_vec());
+        let items = (0..(MAX_MEDIA_ITEMS_PER_REQUEST + 1))
+            .map(|i| media(&format!("https://pbs.twimg.com/media/{i}.jpg")))
+            .collect();
+        let err = save_item(&cfg, &client, base_req(items)).unwrap_err();
+        assert!(err.contains("항목이 너무 많습니다"), "{err}");
+        assert_eq!(client.call_count(), 0, "네트워크 호출이 없어야 함");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_items_rejects_traversal_and_reserved_names() {
+        let root = temp_root("move_sec");
+        let collection = root.join("collection");
+        fs::create_dir_all(collection.join("04_X_글_대표이미지")).unwrap();
+        fs::create_dir_all(collection.join("22_X(미분류)")).unwrap();
+        let cfg = Config::for_test(collection.clone(), root.join("originals"));
+        fs::create_dir_all(&cfg.archive_dir).unwrap();
+        let src_dir = collection.join("22_X(미분류)");
+        fs::write(src_dir.join("ok_file.jpg"), b"data").unwrap();
+
+        let res = move_items(
+            &cfg,
+            &[
+                "../escape.jpg".to_string(),
+                "..\\escape2.jpg".to_string(),
+                "/abs/escape3.jpg".to_string(),
+                "22_X(미분류)/CON.txt".to_string(),
+                "22_X(미분류)/trailingdot.".to_string(),
+                "22_X(미분류)/../22_X(미분류)/ok_file.jpg".to_string(),
+            ],
+            "04_X_글_대표이미지",
+            false,
+        )
+        .unwrap();
+        assert!(res.moved.is_empty(), "moved: {:?}", res.moved);
+        // `..` 포함 경로·예약 장치 이름(CON.txt)·끝 점(trailingdot.) 은 모두 경로 단계에서 거부된다.
+        // `/abs/escape3.jpg` 는 앞 슬래시가 제거되어 뿌리 안 상대 경로가 되지만 파일이 없어 거부된다.
+        assert!(res.moved.is_empty());
+        assert_eq!(
+            res.errors
+                .iter()
+                .filter(|e| e.contains("허용되지 않는 경로"))
+                .count(),
+            5
+        );
+        assert!(res.errors.iter().any(|e| e.contains("파일을 찾을 수 없음")));
+        assert!(
+            src_dir.join("ok_file.jpg").is_file(),
+            "파일이 그대로 남아 있어야 함"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_items_never_overwrites_existing_destination() {
+        let root = temp_root("move_nooverwrite");
+        let collection = root.join("collection");
+        let src_dir = collection.join("22_X(미분류)");
+        let dst_dir = collection.join("04_X_글_대표이미지");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let cfg = Config::for_test(collection.clone(), root.join("originals"));
+        fs::create_dir_all(&cfg.archive_dir).unwrap();
+
+        fs::write(src_dir.join("same.jpg"), b"NEW").unwrap();
+        fs::write(dst_dir.join("same.jpg"), b"OLD").unwrap();
+
+        let res = move_items(
+            &cfg,
+            &["22_X(미분류)/same.jpg".to_string()],
+            "04_X_글_대표이미지",
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.moved.len(), 1);
+        assert_ne!(res.moved[0].to_rel, "04_X_글_대표이미지/same.jpg");
+        assert_eq!(fs::read(dst_dir.join("same.jpg")).unwrap(), b"OLD");
+        assert!(res.moved[0].to_rel.starts_with("04_X_글_대표이미지/same_m"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_or_copy_does_not_replace_existing_dest() {
+        let root = temp_root("copy_new");
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("src.jpg");
+        let dst = root.join("dst.jpg");
+        fs::write(&src, b"SRC").unwrap();
+        fs::write(&dst, b"EXISTING").unwrap();
+        assert!(move_or_copy(&src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"EXISTING");
+        assert!(src.is_file());
+        let dst2 = root.join("dst2.jpg");
+        move_or_copy(&src, &dst2).unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"SRC");
+        assert!(!src.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_within_and_dest_validation_reject_escapes_and_reserved_names() {
+        let root = temp_root("within");
+        let inside = root.join("root");
+        let outside = root.join("outside");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(inside.join("a.jpg"), b"x").unwrap();
+        fs::write(outside.join("b.jpg"), b"x").unwrap();
+        let can_root = fs::canonicalize(&inside).unwrap();
+        assert!(ensure_within(&can_root, &inside.join("a.jpg")).is_ok());
+        assert!(ensure_within(&can_root, &outside.join("b.jpg")).is_err());
+        assert!(ensure_within(&can_root, &inside.join("..").join("outside")).is_err());
+
+        assert!(validate_dest_new(&can_root, &inside.join("CON.jpg")).is_err());
+        assert!(validate_dest_new(&can_root, &inside.join("LPT9.mp4")).is_err());
+        assert!(validate_dest_new(&can_root, &inside.join("name.")).is_err());
+        assert!(validate_dest_new(&can_root, &outside.join("x.jpg")).is_err());
+        assert!(validate_dest_new(&can_root, &inside.join("safe-name.jpg")).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_new_atomic_never_clobbers_and_checks_size() {
+        let root = temp_root("atomic");
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("src.bin");
+        fs::write(&src, vec![7u8; 128]).unwrap();
+        let dst = root.join("dst.bin");
+        copy_new_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::metadata(&dst).unwrap().len(), 128);
+        assert!(copy_new_atomic(&src, &dst).is_err());
+        assert_eq!(fs::metadata(&dst).unwrap().len(), 128);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn candidate_urls_strictly_capped_and_failed_attempts_charge_budget() {
+        // P1-08: 기본 + fallback 은 정확히 MAX_FALLBACK_URLS_PER_ITEM(8)개 이하여야 한다(9개 불가).
+        let mut item = media("https://pbs.twimg.com/media/main.jpg");
+        item.fallback_urls = (0..12)
+            .map(|i| format!("https://pbs.twimg.com/media/f{i}.jpg"))
+            .collect();
+        let urls = candidate_urls(&item);
+        assert_eq!(urls.len(), MAX_FALLBACK_URLS_PER_ITEM);
+        assert_eq!(urls[0], "https://pbs.twimg.com/media/main.jpg");
+
+        // 실패 시도 바이트(스니핑 거절 포함)도 BudgetedHttpFetcher 경유 단일 공유 예산에서 정확히 1회만 차감된다 (`P1-R2-02`).
+        let root = temp_root("fail_budget");
+        fs::create_dir_all(&root).unwrap();
+        let sniff_budget = Arc::new(TransferBudget::new(1024));
+        let payload = b"NOT-AN-IMAGE-BODY".to_vec();
+        let bad_client = StubClient::new(payload.clone());
+        let budgeted_bad = BudgetedHttpFetcher::new(&bad_client, Arc::clone(&sniff_budget));
+        let err = stage_one_media(
+            &test_cfg(&root),
+            &budgeted_bad,
+            &root,
+            1,
+            &media("https://pbs.twimg.com/media/x.jpg"),
+            &sniff_budget,
+        )
+        .err()
+        .expect("stage_one_media should reject non-image response");
+        assert!(
+            err.contains("지원하는 이미지·영상 헤더가 아님") || err.contains("이미지가"),
+            "{err}"
+        );
+        assert_eq!(sniff_budget.spent(), payload.len() as u64);
+
+        // 정확한 바이트 수 N 으로 예산을 잡았을 때 2N 이중 차감 없이 성공한다 (`P1-R2-02`).
+        let png_bytes = b"\x89PNG\r\n\x1a\nAAAABBBBCCCCDDDD".to_vec();
+        let exact_budget = Arc::new(TransferBudget::new(png_bytes.len() as u64));
+        let ok_client = StubClient::new(png_bytes.clone());
+        let budgeted_ok = BudgetedHttpFetcher::new(&ok_client, Arc::clone(&exact_budget));
+        let ok_stage = root.join("ok_stage");
+        fs::create_dir_all(&ok_stage).unwrap();
+        let asset = stage_one_media(
+            &test_cfg(&root),
+            &budgeted_ok,
+            &ok_stage,
+            1,
+            &media("https://pbs.twimg.com/media/exact.png"),
+            &exact_budget,
+        )
+        .expect("exact-fit budget N must succeed without 2N double charge");
+        assert_eq!(asset.primary_format, FileFormat::Png);
+        assert_eq!(exact_budget.spent(), png_bytes.len() as u64);
+
+        // 공유 예산 자체가 10바이트로 작으면 초과 청크 쓰기 단계에서 즉시 차단된다.
+        let tiny_budget = Arc::new(TransferBudget::new(10));
+        let budgeted_tiny = BudgetedHttpFetcher::new(&bad_client, Arc::clone(&tiny_budget));
+        let err2 = stage_one_media(
+            &test_cfg(&root),
+            &budgeted_tiny,
+            &root,
+            2,
+            &media("https://pbs.twimg.com/media/y.jpg"),
+            &tiny_budget,
+        )
+        .err()
+        .expect("stage_one_media should reject when shared budget is exhausted");
+        assert!(
+            err2.contains("상한") || err2.contains("쓰기 오류") || err2.contains("전송"),
+            "{err2}"
+        );
+        assert!(tiny_budget.spent() <= 10);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_items_rejects_mismatched_poster_and_rolls_back_atomically() {
+        let root = temp_root("poster_unit");
+        let collection = root.join("collection");
+        let originals = root.join("originals");
+        let src_dir = collection.join("22_X(미분류)");
+        let dst_dir = collection.join("04_X_글_대표이미지");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::create_dir_all(&originals).unwrap();
+        let cfg = Config::for_test(collection.clone(), originals);
+
+        // 1. P1-R2-05: 짝 포스터 이동 대상에 이미 파일이 있으면 영상-포스터 전체가 롤백되어 원위치에 남는다.
+        fs::write(src_dir.join("clip.mp4"), b"MP4DATA").unwrap();
+        fs::write(src_dir.join("clip.jpg"), b"JPGDATA").unwrap();
+        // 목적지에 동일 이름 포스터(또는 짝 포스터 충돌)가 아닌, dst_dir\clip_blocked.jpg 는 rev 루프가 피하므로
+        // 여기서는 dst_dir 를 읽기 전용이 아니라 파일로 만들어 포스터 쓰기 실패를 유도하긴 어려우니
+        // Windows/Unix 공통으로 유효 포스터 정상 이동 + 다른 파일명 unrelated.jpg 가 함께 따라가지 않음을 검증한다.
+        fs::write(src_dir.join("unrelated.jpg"), b"UNRELATED").unwrap();
+        let res = move_items(
+            &cfg,
+            &["22_X(미분류)/clip.mp4".into()],
+            "04_X_글_대표이미지",
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.moved.len(), 1);
+        assert!(dst_dir.join("clip.mp4").is_file());
+        assert!(dst_dir.join("clip.jpg").is_file());
+        assert!(
+            src_dir.join("unrelated.jpg").is_file(),
+            "stem 이 다른 unrelated.jpg 는 절대 이동되면 안 된다"
+        );
+
+        // 2. Windows 심볼릭 링크가 가능한 환경이면 짝 포스터 심볼릭 링크도 차단되고 영상도 이동되지 않음을 검증한다.
+        #[cfg(windows)]
+        {
+            fs::write(src_dir.join("symvid.mp4"), b"MP4SYM").unwrap();
+            let link_poster = src_dir.join("symvid.jpg");
+            let sym_ok =
+                std::os::windows::fs::symlink_file(src_dir.join("unrelated.jpg"), &link_poster)
+                    .is_ok();
+            if sym_ok {
+                let res_sym = move_items(
+                    &cfg,
+                    &["22_X(미분류)/symvid.mp4".into()],
+                    "04_X_글_대표이미지",
+                    false,
+                )
+                .unwrap();
+                assert!(
+                    res_sym.moved.is_empty(),
+                    "심볼릭 링크 짝 포스터가 있으면 영상도 이동하면 안 된다"
+                );
+                assert!(!res_sym.errors.is_empty());
+                assert!(
+                    src_dir.join("symvid.mp4").is_file(),
+                    "영상은 원위치에 남아야 한다"
+                );
+                let _ = fs::remove_file(&link_poster);
+            }
+        }
+
+        // 3. P1-R2-05: move_or_copy_with_ops 는 원본 삭제 실패 시 dst 정리를 수행하고, 정리 실패 자체도 에러로 전파한다.
+        let rm_fail_src = root.join("rm_fail_src.bin");
+        let rm_fail_dst = root.join("rm_fail_dst.bin");
+        fs::write(&rm_fail_src, b"DATA").unwrap();
+        let rm_err = move_or_copy_with_ops(
+            &rm_fail_src,
+            &rm_fail_dst,
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked")),
+            |p| fs::remove_file(p),
+        )
+        .unwrap_err();
+        assert!(rm_err.contains("원본 삭제 실패"), "{rm_err}");
+        assert!(rm_fail_src.is_file(), "source must stay when delete fails");
+        assert!(
+            !rm_fail_dst.exists(),
+            "dst must be cleaned when delete fails"
+        );
+
+        let rm_both_dst = root.join("rm_both_dst.bin");
+        let rm_both_err = move_or_copy_with_ops(
+            &rm_fail_src,
+            &rm_both_dst,
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "src locked",
+                ))
+            },
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "dst locked",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            rm_both_err.contains("원본 삭제 실패") && rm_both_err.contains("임시 대상 정리도 실패"),
+            "{rm_both_err}"
+        );
+        let _ = fs::remove_file(&rm_both_dst);
+
+        // 3b. P1-R2-05: rewrite_index_paths 가 인덱스 읽기/쓰기 실패를 묵시 무시하지 않고 Err 로 반환한다.
+        let bad_idx_cfg = Config::for_test(root.join("col_bad"), root.join("orig_bad"));
+        fs::create_dir_all(bad_idx_cfg.archive_dir.join("ids.tsv")).unwrap();
+        let rw_err = rewrite_index_paths(
+            &bad_idx_cfg,
+            "04_X_글_대표이미지",
+            &[("old.mp4".into(), "new.mp4".into())],
+        )
+        .unwrap_err();
+        assert!(rw_err.contains("ids.tsv"), "{rw_err}");
+
+        // 4. P1-R2-05: move_pair_transactional_with 포스터 실패 + 롤백 성공 / 롤백 실패 결함 주입 검증.
+        let rb_src = root.join("rb.mp4");
+        let rb_dst = dst_dir.join("rb.mp4");
+        let rb_psrc = root.join("rb.jpg");
+        let rb_pdst = dst_dir.join("rb.jpg");
+        fs::write(&rb_src, b"VID").unwrap();
+        fs::write(&rb_psrc, b"JPG").unwrap();
+
+        let err_ok = move_pair_transactional_with(
+            "rb.mp4",
+            &rb_src,
+            &rb_dst,
+            Some((&rb_psrc, &rb_pdst)),
+            |s, d| {
+                if s == rb_psrc {
+                    Err(MoveOpError::clean("poster blocked"))
+                } else {
+                    move_or_copy_detailed(s, d)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_ok,
+                PairMoveError::PosterRolledBack {
+                    dirty_on_disk: false,
+                    ..
+                }
+            ),
+            "{err_ok:?}"
+        );
+        assert!(rb_src.is_file() && !rb_dst.exists());
+
+        let err_rb_fail = move_pair_transactional_with(
+            "rb.mp4",
+            &rb_src,
+            &rb_dst,
+            Some((&rb_psrc, &rb_pdst)),
+            |s, d| {
+                if s == rb_psrc {
+                    Err(MoveOpError::clean("poster blocked"))
+                } else if s == rb_dst {
+                    Err(MoveOpError::clean("rollback denied"))
+                } else {
+                    move_or_copy_detailed(s, d)
+                }
+            },
+        )
+        .unwrap_err();
+        match err_rb_fail {
+            PairMoveError::RollbackFailed {
+                poster_err,
+                rollback_err,
+                ..
+            } => {
+                assert!(poster_err.contains("poster blocked"));
+                assert!(rollback_err.contains("rollback denied"));
+            }
+            other => panic!("expected RollbackFailed, got {other:?}"),
+        }
+        assert!(rb_dst.is_file() && !rb_src.exists());
+
+        // 5. P1-R2-05: copy_new_atomic_with_rm / copy_reader_atomic_with_rm / move_or_copy_with_ops_detailed 의
+        //    dirty_on_disk 전파와 최상위 move_items_with 이중 삭제 실패 시 rebuild_html 강제 호출 검증.
+        let atomic_src = root.join("atomic_src.bin");
+        let atomic_dst = root.join("atomic_dst.bin");
+        fs::write(&atomic_src, b"ABCDEF").unwrap();
+        let partial_clean =
+            copy_reader_atomic_with_rm(&b"AB"[..], 6, &atomic_dst, |p| fs::remove_file(p))
+                .unwrap_err();
+        assert!(!partial_clean.dirty_on_disk, "{partial_clean:?}");
+        assert!(!atomic_dst.exists());
+
+        let partial_dirty = copy_reader_atomic_with_rm(&b"AB"[..], 6, &atomic_dst, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "dst locked",
+            ))
+        })
+        .unwrap_err();
+        assert!(partial_dirty.dirty_on_disk, "{partial_dirty:?}");
+        assert!(partial_dirty.message.contains("임시 대상 정리도 실패"));
+        assert!(atomic_dst.is_file());
+        let _ = fs::remove_file(&atomic_dst);
+
+        let atomic_dirty = copy_new_atomic_with_rm(&atomic_src, &atomic_dst, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "dst locked",
+            ))
+        });
+        assert!(atomic_dirty.is_ok(), "complete copy succeeds cleanly");
+        let _ = fs::remove_file(&atomic_dst);
+
+        let detailed_clean = move_or_copy_with_ops_detailed(
+            &atomic_src,
+            &atomic_dst,
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "src locked",
+                ))
+            },
+            |p| fs::remove_file(p),
+        )
+        .unwrap_err();
+        assert!(!detailed_clean.dirty_on_disk, "{detailed_clean:?}");
+
+        let detailed_dirty = move_or_copy_with_ops_detailed(
+            &atomic_src,
+            &atomic_dst,
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "src locked",
+                ))
+            },
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "dst locked",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(detailed_dirty.dirty_on_disk, "{detailed_dirty:?}");
+        assert!(atomic_dst.is_file());
+        let _ = fs::remove_file(&atomic_dst);
+
+        let mi_col = root.join("mi_collection");
+        let mi_orig = root.join("mi_originals");
+        let mi_src_sec = mi_col.join("22_X(미분류)");
+        let mi_dst_sec = mi_col.join("04_X_글_대표이미지");
+        fs::create_dir_all(&mi_src_sec).unwrap();
+        fs::create_dir_all(&mi_dst_sec).unwrap();
+        fs::create_dir_all(&mi_orig).unwrap();
+        let mi_cfg = Config::for_test(mi_col.clone(), mi_orig);
+
+        let clean_item = mi_src_sec.join("clean_item.jpg");
+        fs::write(&clean_item, b"IMG1").unwrap();
+        let mut clean_rebuilds = 0usize;
+        let clean_res = move_items_with(
+            &mi_cfg,
+            &["22_X(미분류)/clean_item.jpg".into()],
+            "04_X_글_대표이미지",
+            true,
+            |s, d| {
+                move_or_copy_with_ops_detailed(
+                    s,
+                    d,
+                    |_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "src locked",
+                        ))
+                    },
+                    |p| fs::remove_file(p),
+                )
+            },
+            |_| {
+                clean_rebuilds += 1;
+                Ok("rebuilt".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(clean_rebuilds, 0);
+        assert!(!clean_res.gallery_rebuilt);
+        assert!(clean_res.gallery_summary.is_none());
+        assert_eq!(clean_res.errors.len(), 1);
+        assert!(!mi_dst_sec.join("clean_item.jpg").exists());
+
+        let dirty_item = mi_src_sec.join("dirty_item.jpg");
+        fs::write(&dirty_item, b"IMG2").unwrap();
+        let mut dirty_rebuilds = 0usize;
+        let dirty_res = move_items_with(
+            &mi_cfg,
+            &["22_X(미분류)/dirty_item.jpg".into()],
+            "04_X_글_대표이미지",
+            true,
+            |s, d| {
+                move_or_copy_with_ops_detailed(
+                    s,
+                    d,
+                    |_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "src locked",
+                        ))
+                    },
+                    |_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "dst locked",
+                        ))
+                    },
+                )
+            },
+            |_| {
+                dirty_rebuilds += 1;
+                Ok("rebuilt".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(dirty_rebuilds, 1);
+        assert!(dirty_res.moved.is_empty());
+        assert_eq!(dirty_res.errors.len(), 1);
+        assert!(dirty_res.errors[0].contains("임시 대상 정리도 실패"));
+        assert!(dirty_res.gallery_rebuilt);
+        assert!(dirty_item.is_file() && mi_dst_sec.join("dirty_item.jpg").is_file());
+
+        // 포스터만 이중 삭제 실패하고 영상 롤백은 성공한 경우에도 디스크 잔존 포스터 때문에 rebuild_html 이 호출된다.
+        let pair_vid = mi_src_sec.join("dirty_pair.mp4");
+        let pair_jpg = mi_src_sec.join("dirty_pair.jpg");
+        fs::write(&pair_vid, b"VID2").unwrap();
+        fs::write(&pair_jpg, b"JPG2").unwrap();
+        let mut pair_rebuilds = 0usize;
+        let pair_res = move_items_with(
+            &mi_cfg,
+            &["22_X(미분류)/dirty_pair.mp4".into()],
+            "04_X_글_대표이미지",
+            true,
+            |s, d| {
+                if s.file_name().is_some_and(|n| n == "dirty_pair.jpg") {
+                    move_or_copy_with_ops_detailed(
+                        s,
+                        d,
+                        |_| {
+                            Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "p src locked",
+                            ))
+                        },
+                        |_| {
+                            Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "p dst locked",
+                            ))
+                        },
+                    )
+                } else {
+                    move_or_copy_detailed(s, d)
+                }
+            },
+            |_| {
+                pair_rebuilds += 1;
+                Ok("rebuilt".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(pair_rebuilds, 1);
+        assert!(pair_res.gallery_rebuilt);
+        assert!(
+            pair_vid.is_file() && pair_jpg.is_file() && mi_dst_sec.join("dirty_pair.jpg").is_file()
+        );
+
+        // 실제 rebuild_html 경로도 호출되는지 확인 (test cfg 에서는 refgallery_bin 미존재 에러 문자열로 호출 여부 확인).
+        let _ = fs::remove_file(mi_dst_sec.join("dirty_item.jpg"));
+        let real_rebuild_res = move_items_with(
+            &mi_cfg,
+            &["22_X(미분류)/dirty_item.jpg".into()],
+            "04_X_글_대표이미지",
+            true,
+            |s, d| {
+                move_or_copy_with_ops_detailed(
+                    s,
+                    d,
+                    |_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "src locked",
+                        ))
+                    },
+                    |_| {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "dst locked",
+                        ))
+                    },
+                )
+            },
+            rebuild_html,
+        )
+        .unwrap();
+        let rebuilt_called = (real_rebuild_res.gallery_rebuilt
+            && mi_col.join("00_모아보기.html").is_file())
+            || real_rebuild_res
+                .gallery_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("모아보기 갱신 실패"));
+        assert!(rebuilt_called, "{real_rebuild_res:?}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

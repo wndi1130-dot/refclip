@@ -21,7 +21,9 @@
     "https://*.pinterest.co.kr/*",
     "https://*.pinterest.jp/*",
     "https://*.pinimg.com/*",
-    "https://*.twimg.com/*"
+    "https://*.twimg.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "background": {
     "service_worker": "src/background.js",
@@ -86,8 +88,8 @@
     },
     {
       "matches": [
-        "http://127.0.0.1:5191/*",
-        "http://localhost:5191/*"
+        "http://127.0.0.1/*",
+        "http://localhost/*"
       ],
       "js": [
         "src/gallery-bridge.js"

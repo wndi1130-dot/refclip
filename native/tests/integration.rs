@@ -855,3 +855,159 @@ fn concurrent_ntfs_stress_duplicate_race_and_stale_staging_cleanup() {
     assert!(cleaned >= 1);
     assert!(!orphan.exists());
 }
+
+#[test]
+fn broken_stdout_exits_nonzero_even_while_stdin_stays_open() {
+    // P2-R2-01: stdin 파이프를 열어 둔 상태에서 stdout 만 닫히면 호스트가 멈추지 않고 비정상 종료(exit!=0)해야 한다.
+    let ws = TempWorkspace::new("broken_stdout");
+    let exe = env!("CARGO_BIN_EXE_refclip-host");
+    let mut child = Command::new(exe)
+        .env("REFCLIP_COLLECTION_ROOT", &ws.collection)
+        .env("REFCLIP_ORIGINALS_ROOT", &ws.originals)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn refclip-host");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    // 1. 정상 ping 프레임 1회 왕복 확인.
+    write_frame(
+        &mut stdin,
+        &serde_json::json!({"action": "ping", "req_id": "p1"}),
+    )
+    .unwrap();
+    let first = refclip_host::protocol::read_frame(&mut stdout)
+        .unwrap()
+        .expect("first ping reply");
+    let first_v: Value = serde_json::from_slice(&first).unwrap();
+    assert!(first_v["ok"].as_bool().unwrap_or(false));
+
+    // 2. stdin 은 계속 열어 둔 채 stdout 파이프 읽기 끝만 닫고 후속 요청 1건을 보낸다.
+    drop(stdout);
+    let _ = write_frame(
+        &mut stdin,
+        &serde_json::json!({"action": "list_sections", "req_id": "p2"}),
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let mut timed_out = true;
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            timed_out = false;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if timed_out {
+        let _ = child.kill();
+    }
+    let st = child.wait().expect("wait refclip-host");
+    assert!(
+        !timed_out,
+        "stdout closed with stdin open should make refclip-host exit promptly"
+    );
+    assert!(
+        !st.success(),
+        "expected non-zero exit after stdout broken pipe, got {st}"
+    );
+    drop(stdin);
+
+    // Part 2 (P2-R2-01): 워커 슬롯이 stalled 로컬 소켓으로 점유된 상태에서 stdout 이 끊겨도
+    // 무한 대기(join hang) 없이 2초 내에 비정상 종료(exit!=0)해야 한다.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stalled listener");
+    let stall_port = listener.local_addr().unwrap().port();
+    let stop_accept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = std::sync::Arc::clone(&stop_accept);
+    let _ = listener.set_nonblocking(true);
+    let stall_thread = thread::spawn(move || {
+        let mut conns = Vec::new();
+        while !stop_c.load(std::sync::atomic::Ordering::Acquire) {
+            match listener.accept() {
+                Ok((s, _)) => conns.push(s),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut stalled_child = Command::new(exe)
+        .env("REFCLIP_COLLECTION_ROOT", &ws.collection)
+        .env("REFCLIP_ORIGINALS_ROOT", &ws.originals)
+        .env("REFCLIP_ALLOW_LOOPBACK_HTTP", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn refclip-host for stalled worker test");
+
+    let mut st_in = stalled_child.stdin.take().unwrap();
+    let mut st_out = stalled_child.stdout.take().unwrap();
+    write_frame(
+        &mut st_in,
+        &serde_json::json!({"action": "ping", "req_id": "s-ping"}),
+    )
+    .unwrap();
+    let p_reply = refclip_host::protocol::read_frame(&mut st_out)
+        .unwrap()
+        .expect("ping reply");
+    let p_val: Value = serde_json::from_slice(&p_reply).unwrap();
+    assert!(p_val["ok"].as_bool().unwrap_or(false));
+
+    // MAX_CONCURRENT_WORKERS(6) 중 5개 슬롯을 응답 없는 소켓으로 점유한 뒤 stdout 을 닫고 빠른 요청을 보낸다.
+    for i in 0..5 {
+        write_frame(
+            &mut st_in,
+            &serde_json::json!({
+                "action": "save_item",
+                "req_id": format!("hang-{i}"),
+                "platform": "x",
+                "source_url": format!("https://x.com/user/status/999000{i}"),
+                "source_id": format!("999000{i}"),
+                "title": "stalled worker",
+                "media": [{
+                    "kind": "image",
+                    "url": format!("http://127.0.0.1:{stall_port}/stalled_{i}.jpg")
+                }]
+            }),
+        )
+        .unwrap();
+    }
+    thread::sleep(std::time::Duration::from_millis(120));
+    drop(st_out);
+    let _ = write_frame(
+        &mut st_in,
+        &serde_json::json!({"action": "list_sections", "req_id": "s-wake"}),
+    );
+
+    let t0 = std::time::Instant::now();
+    let stall_deadline = t0 + std::time::Duration::from_secs(2);
+    let mut stall_timed_out = true;
+    while std::time::Instant::now() < stall_deadline {
+        if stalled_child.try_wait().unwrap().is_some() {
+            stall_timed_out = false;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if stall_timed_out {
+        let _ = stalled_child.kill();
+    }
+    let st2 = stalled_child.wait().expect("wait stalled refclip-host");
+    stop_accept.store(true, std::sync::atomic::Ordering::Release);
+    let _ = stall_thread.join();
+    drop(st_in);
+    assert!(
+        !stall_timed_out,
+        "stalled workers must not hang broken-stdout shutdown >2s (elapsed {:?})",
+        t0.elapsed()
+    );
+    assert!(
+        !st2.success(),
+        "expected non-zero exit when stdout breaks with stalled workers, got {st2}"
+    );
+}

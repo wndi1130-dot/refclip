@@ -84,6 +84,73 @@
     return Math.max(parseInt(m[1], 10) || 0, parseInt(m[2], 10) || 0);
   }
 
+  // --- MAIN-world `page-hook.js` 응답 검증 (P1-05) ---
+  // page-hook 은 신뢰할 수 없는 페이지 컨텍스트(MAIN world)에서 응답한다. 실제 저장 전에
+  // https + X/핀터레스트 CDN 도메인 + 안전한 ID + 미디어 배열 상한(24)을 다시 확인한다.
+  const SAFE_MEDIA_MAX = 24;
+  const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+  const SAFE_MEDIA_KINDS = new Set(["photo", "video", "animated_gif"]);
+  const CDN_HOSTS = new Set([
+    "pbs.twimg.com",
+    "video.twimg.com",
+    "abs.twimg.com",
+    "i.pinimg.com",
+    "v.pinimg.com",
+    "v1.pinimg.com",
+    "videos.pinimg.com",
+  ]);
+
+  function isAllowedCdnUrl(urlStr) {
+    if (typeof urlStr !== "string" || !urlStr) return false;
+    try {
+      const u = new URL(urlStr);
+      if (u.protocol !== "https:") return false;
+      // 허용 CDN 호스트만. 접미사 매칭으로 `evilpinimg.com` 같은 유사 도메인도 막는다.
+      return CDN_HOSTS.has(u.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
+  /** page-hook 응답 항목을 안전한 저장 payload 미디어로만 정규화한다(최대 24건). */
+  function sanitizeHookedMedia(mediaList) {
+    if (!Array.isArray(mediaList)) return [];
+    const out = [];
+    for (const m of mediaList) {
+      if (out.length >= SAFE_MEDIA_MAX) break;
+      if (!m || typeof m !== "object") continue;
+      const url = isAllowedCdnUrl(m.url) ? m.url : "";
+      const hls = isAllowedCdnUrl(m.hls_url) ? m.hls_url : null;
+      if (!url && !hls) continue;
+      const kind = SAFE_MEDIA_KINDS.has(m.kind) ? m.kind : "photo";
+      out.push({
+        kind,
+        url,
+        fallback_urls: Array.isArray(m.fallback_urls)
+          ? m.fallback_urls.filter(isAllowedCdnUrl).slice(0, 4)
+          : [],
+        hls_url: hls,
+        poster_url: isAllowedCdnUrl(m.poster_url) ? m.poster_url : null,
+      });
+    }
+    return out;
+  }
+
+  /** page-hook 응답이 저장 가능한 모양인지 검사해 정규화한다. 실패 시 null. */
+  function sanitizeHookedItem(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const sourceId = typeof raw.source_id === "string" ? raw.source_id : "";
+    if (!SAFE_ID_RE.test(sourceId)) return null;
+    const media = sanitizeHookedMedia(raw.media);
+    if (media.length === 0) return null;
+    return {
+      source_id: sourceId,
+      author: typeof raw.author === "string" ? raw.author.slice(0, 128) : "",
+      title: typeof raw.title === "string" ? raw.title.slice(0, 2048) : "",
+      media,
+    };
+  }
+
   function pickBestXVideo(variants) {
     if (!Array.isArray(variants)) return { mp4: "", hls: null };
     let mp4s = variants
@@ -396,6 +463,10 @@
     pickBestXVideo,
     extractTweetsFromGraphQL,
     extractPinsFromJson,
+    isAllowedCdnUrl,
+    sanitizeHookedMedia,
+    sanitizeHookedItem,
+    SAFE_MEDIA_MAX,
   };
 
   if (typeof module !== "undefined" && module.exports) {

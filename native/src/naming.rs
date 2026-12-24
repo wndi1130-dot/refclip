@@ -5,6 +5,41 @@ use std::path::{Path, PathBuf};
 pub const MAX_FULL_PATH_CHARS: usize = 235;
 const FORBIDDEN: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Windows 예약 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`)인가?
+/// Windows 는 `CON.txt` 처럼 확장자가 붙어도 예약 이름으로 취급하므로 첫 점 앞부분으로 판정한다.
+pub fn is_reserved_windows_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    let upper = base.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    RESERVED_DEVICE_NAMES.iter().any(|n| *n == upper)
+}
+
+/// 경로 한 칸(구역명·파일명)으로 안전하게 쓸 수 있는가?
+/// 빈 칸, `.`/`..`, 구분자·드라이브 문자·NUL, 앞의 `.`/`_`, 끝의 점·공백,
+/// Windows 예약 장치 이름을 모두 거부한다.
+pub fn is_safe_path_segment(segment: &str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return false;
+    }
+    if segment.starts_with('.') || segment.starts_with('_') {
+        return false;
+    }
+    if segment.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    if segment.ends_with('.') || segment.ends_with(' ') {
+        return false;
+    }
+    if segment.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    !is_reserved_windows_name(segment)
+}
+
 /// Windows 금지 문자와 제어 문자를 제거하고 공백을 정리한다.
 pub fn clean_segment(raw: &str, replace_hyphen: bool, space_to_underscore: bool) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -229,18 +264,39 @@ pub fn fit_stem_for_dir(dest_dir: &Path, ko: &str, en: &str, suffix: &str, ext: 
 }
 
 /// 대상 폴더에 충돌이 없는 최종 stem 을 찾는다(같은 이름 있으면 `_2`, `_3`…).
+///
+/// 100개 후보가 모두 충돌하면 덮어쓰지 않고 [`StemExhausted`] 오류를 돌려준다.
+/// (호출측은 이 오류를 그대로 사용자 오류로 노출해야 한다.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StemExhausted {
+    pub candidate: String,
+}
+
+impl std::fmt::Display for StemExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "같은 이름의 파일이 너무 많아 안전한 새 이름을 만들지 못했습니다: {}",
+            self.candidate
+        )
+    }
+}
+
+impl std::error::Error for StemExhausted {}
+
 pub fn choose_unique_stem(
     dest_dir: &Path,
     ko: &str,
     en: &str,
     index_suffix: &str,
     exts_to_reserve: &[&str],
-) -> (String, Vec<PathBuf>) {
+) -> Result<(String, Vec<PathBuf>), StemExhausted> {
     let max_ext = exts_to_reserve
         .iter()
         .copied()
         .max_by_key(|e| e.len())
         .unwrap_or("mp4");
+    let mut last_stem = String::new();
     for rev in 0usize..100 {
         let suffix = if rev == 0 {
             index_suffix.to_string()
@@ -248,20 +304,18 @@ pub fn choose_unique_stem(
             format!("{index_suffix}_r{rev}")
         };
         let stem = fit_stem_for_dir(dest_dir, ko, en, &suffix, max_ext);
+        last_stem = stem.clone();
         let paths: Vec<PathBuf> = exts_to_reserve
             .iter()
             .map(|e| dest_dir.join(format!("{stem}.{e}")))
             .collect();
         if paths.iter().all(|p| !p.exists()) {
-            return (stem, paths);
+            return Ok((stem, paths));
         }
     }
-    let fallback = format!("ref_{}_{}", std::process::id(), index_suffix);
-    let paths = exts_to_reserve
-        .iter()
-        .map(|e| dest_dir.join(format!("{fallback}.{e}")))
-        .collect();
-    (fallback, paths)
+    Err(StemExhausted {
+        candidate: dest_dir.join(last_stem).to_string_lossy().into_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -323,6 +377,49 @@ mod tests {
             None,
         );
         assert_eq!(ko2, "핀터_20261129_650997");
+    }
+
+    #[test]
+    fn rejects_reserved_device_names_and_bad_segments() {
+        for s in [
+            "CON", "con", "CON.txt", "PRN", "AUX", "NUL", "COM1", "com9.log", "LPT1", "LPT9.tar",
+        ] {
+            assert!(is_reserved_windows_name(s), "{s}");
+            assert!(!is_safe_path_segment(s), "{s}");
+        }
+        for s in [
+            "..", ".", "", "_hidden", ".hidden", "a/b", "a\\b", "C:", "a\0b", "a.", "a ",
+        ] {
+            assert!(!is_safe_path_segment(s), "{s:?}");
+        }
+        for s in ["22_X(미분류)", "04_X_글_대표이미지", "가-A.jpg", "a b"] {
+            assert!(is_safe_path_segment(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn choose_unique_stem_errors_when_all_candidates_collide() {
+        let dir =
+            std::env::temp_dir().join(format!("refclip_naming_exhaust_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stem, paths) = choose_unique_stem(&dir, "가", "A", "", &["jpg"]).unwrap();
+        assert_eq!(paths.len(), 1);
+        std::fs::write(&paths[0], b"x").unwrap();
+        // 첫 후보는 충돌하지만 `_r1` 후보가 남아 있다.
+        let (stem2, _) = choose_unique_stem(&dir, "가", "A", "", &["jpg"]).unwrap();
+        assert_ne!(stem, stem2);
+
+        // 후보 100개를 모두 점유하면 오류(덮어쓰기 금지).
+        let stem0 = fit_stem_for_dir(&dir, "나", "B", "", "jpg");
+        std::fs::write(dir.join(format!("{stem0}.jpg")), b"x").unwrap();
+        for rev in 1usize..100 {
+            let stem = fit_stem_for_dir(&dir, "나", "B", &format!("_r{rev}"), "jpg");
+            std::fs::write(dir.join(format!("{stem}.jpg")), b"x").unwrap();
+        }
+        let err = choose_unique_stem(&dir, "나", "B", "", &["jpg"]).expect_err("고갈 오류");
+        assert!(err.to_string().contains("새 이름"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

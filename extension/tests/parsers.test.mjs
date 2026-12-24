@@ -3,6 +3,8 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const shared = require("../src/shared.js");
+const bg = require("../src/background.js");
+const bridge = require("../src/gallery-bridge.js");
 
 let passed = 0;
 function test(name, fn) {
@@ -156,6 +158,73 @@ test("extractPinsFromJson handles video pins (MP4 + HLS), photo pins, and Idea p
   assert.equal(p2.media[0].url, "https://v1.pinimg.com/videos/mc/720p/11/22/33/v.mp4");
   assert.equal(p2.media[0].hls_url, "https://v1.pinimg.com/videos/iht/hls/11/22/33/v.m3u8");
   assert.equal(p2.media[0].poster_url, "https://i.pinimg.com/videos/thumbnails/originals/11/22/33/t.jpg");
+});
+
+test("background sanitizeSaveItem and isGalleryBridgeSender enforce SSRF and installed origin gates", () => {
+  const clean = bg.sanitizeSaveItem({
+    platform: "x",
+    source_id: "123456",
+    source_url: "https://x.com/u/status/123456",
+    media: [
+      { kind: "photo", url: "https://pbs.twimg.com/media/ok.jpg" },
+      { kind: "photo", url: "http://127.0.0.1:8080/evil.jpg" },
+    ],
+  });
+  assert.equal(clean.media.length, 1);
+  assert.equal(clean.media[0].url, "https://pbs.twimg.com/media/ok.jpg");
+
+  // Exact configured port required (default 5191 or custom port, never mismatched port).
+  assert.equal(
+    bg.isGalleryBridgeSender({ tab: { url: "http://127.0.0.1:5299/00_모아보기.html" }, frameId: 0 }, 5299, "D:\\col"),
+    true
+  );
+  assert.equal(
+    bg.isGalleryBridgeSender({ tab: { url: "http://127.0.0.1:5191/00_모아보기.html" }, frameId: 0 }, 5299, "D:\\col"),
+    false
+  );
+  assert.equal(
+    bg.isGalleryBridgeSender({ tab: { url: "http://127.0.0.1:5299/00_모아보기.html" }, frameId: 1 }, 5299, "D:\\col"),
+    false
+  );
+
+  // Installed collection_root exact file:// path match required.
+  assert.equal(
+    bg.isGalleryBridgeSender(
+      { tab: { url: "file:///D:/RefClip/collection/00_%EB%AA%A8%EC%95%84%EB%B3%B4%EA%B8%B0.html" }, frameId: 0 },
+      5191,
+      "D:\\RefClip\\collection"
+    ),
+    true
+  );
+  assert.equal(
+    bg.isGalleryBridgeSender(
+      { tab: { url: "file:///C:/Temp/00_%EB%AA%A8%EC%95%84%EB%B3%B4%EA%B8%B0.html" }, frameId: 0 },
+      5191,
+      "D:\\RefClip\\collection"
+    ),
+    false
+  );
+  assert.equal(
+    bg.isGalleryBridgeSender(
+      { tab: { url: "file:///D:/RefClip/collection/00_%EB%AA%A8%EC%95%84%EB%B3%B4%EA%B8%B0.html" }, frameId: 0 },
+      5191,
+      ""
+    ),
+    false
+  );
+
+  // Bridge DTO drops extra properties like `type`.
+  const dto = bridge.buildDto("MOVE_ITEMS", {
+    type: "HIJACK",
+    items: ["a.jpg"],
+    target_section: "04_X",
+  });
+  assert.deepEqual(dto, {
+    type: "MOVE_ITEMS",
+    items: ["a.jpg"],
+    target_section: "04_X",
+    rebuild_html: true,
+  });
 });
 
 console.log(`All ${passed} extension JS tests passed!`);
