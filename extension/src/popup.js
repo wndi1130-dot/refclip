@@ -4,6 +4,8 @@
   const statusDot = document.getElementById("statusDot");
   const statusText = document.getElementById("statusText");
   const disconnectBox = document.getElementById("disconnectBox");
+  const disconnectTitle = document.getElementById("disconnectTitle");
+  const installHint = document.getElementById("installHint");
   const disconnectReason = document.getElementById("disconnectReason");
   const startPickerBtn = document.getElementById("startPickerBtn");
   const openGalleryBtn = document.getElementById("openGalleryBtn");
@@ -275,8 +277,14 @@
   async function refresh() {
     const ping = await sendBg({ type: "PING" });
     if (!ping?.ok) {
+      // 호스트가 살아서 설정 오류를 알려 온 경우다. 다시 설치해도 설정 파일은 고쳐지지 않는다.
+      const configError = Boolean(ping?.message?.startsWith("설정 오류"));
       statusDot.className = "dot err";
-      statusText.textContent = "연결 끊김";
+      statusText.textContent = configError ? "설정 오류" : "연결 끊김";
+      disconnectTitle.textContent = configError
+        ? "설정 파일을 고친 뒤 다시 열어 주세요"
+        : "Native Host 에 연결하지 못했습니다";
+      installHint.hidden = configError;
       disconnectBox.hidden = false;
       disconnectReason.textContent = ping?.message || "Native Messaging Host 응답 없음";
       startPickerBtn.disabled = true;

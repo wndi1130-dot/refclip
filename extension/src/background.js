@@ -103,6 +103,10 @@ if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
   });
 }
 
+function isConfigError(msg) {
+  return msg?.ok === false && String(msg.message || "").startsWith("설정 오류");
+}
+
 function ensurePort() {
   if (nativePort) return nativePort;
   nativePort = chrome.runtime.connectNative(HOST_NAME);
@@ -114,6 +118,13 @@ function ensurePort() {
       clearTimeout(entry.timer);
       pending.delete(id);
       entry.resolve(msg);
+    }
+    // 호스트는 시작할 때 한 번만 설정을 읽는다. 설정이 틀렸다고 하면 연결을 놓아,
+    // 사용자가 파일을 고친 뒤 다시 열었을 때 새 호스트가 새 설정을 읽게 한다.
+    if (isConfigError(msg) && pending.size === 0 && nativePort) {
+      const stale = nativePort;
+      nativePort = null;
+      stale.disconnect();
     }
   });
 
@@ -297,6 +308,9 @@ async function verifyGallerySession(sender, msg, nativeCaller = sendNative) {
     info = await nativeCaller({ action: "ping" }, 5_000);
   } catch {
     return { ok: false, message: "Native Host 설정을 확인할 수 없습니다" };
+  }
+  if (isConfigError(info)) {
+    return { ok: false, message: info.message };
   }
   const port = info?.data?.serve_port;
   const collectionRoot = info?.data?.collection_root || "";
@@ -966,6 +980,7 @@ if (typeof module !== "undefined" && module.exports) {
     isSameExtensionSender,
     isGalleryBridgeSender,
     verifyGallerySession,
+    sendNative,
     normalizeFsPath,
     sanitizeSaveItem,
     safeHttpsUrl,

@@ -93,6 +93,10 @@ fn wait_handles_bounded(
 
 fn dispatch(cfg: &Config, client: &dyn HttpFetcher, req: Request) -> Response {
     let req_id = req.req_id().to_string();
+    // 설정 파일이 깨진 상태에서는 기본값 폴더로 흘러가 저장·이동·색인 변경이 일어나지 않게 입구에서 막는다.
+    if let Some(reason) = cfg.config_error.as_deref() {
+        return Response::err(req_id, format!("설정 오류: {reason}"));
+    }
     match req {
         Request::Ping { .. } => {
             let idx = SavedIndex::load(cfg);
@@ -444,7 +448,11 @@ fn main() -> ExitCode {
         if let Ok(s) = serde_json::to_string_pretty(&resp) {
             println!("{s}");
         }
-        return ExitCode::SUCCESS;
+        return if resp.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
 
     run_stdio_loop(&cfg)
