@@ -9,7 +9,7 @@
 [![CI](https://github.com/wndi1130-dot/refclip/actions/workflows/ci.yml/badge.svg)](https://github.com/wndi1130-dot/refclip/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/Rust-Native%20Host%20%2B%20Zero--Dep%20Gallery-orange?logo=rust)
 ![Chrome MV3](https://img.shields.io/badge/Chrome%20%2F%20Edge-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-129%2F129%20Passing-4ade80)
+![Tests](https://img.shields.io/badge/Tests-194%2F194%20Passing-4ade80)
 ![Local-First](https://img.shields.io/badge/Cloud%20%2F%20Telemetry-Zero-ffd45e)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
@@ -49,7 +49,7 @@
 | **Native Host (`refclip-host.exe`)** | **2.40 MiB** (`2,514,944 B`) | Rust (`ureq` + `rustls`, LTO, strip), 6워커 동시 stdio 멀티플렉싱 |
 | **스튜디오 갤러리 (`refgallery.exe`)** | **414 KiB** (`423,936 B`) | **외부 Cargo 의존성 0개** (순수 Rust `std`), PID 고유 임시파일 원자적 교체 |
 | **로컬 Range 서버 (`refserve.exe`)** | **344 KiB** (`352,256 B`) | **외부 Cargo 의존성 0개**, `127.0.0.1:5191` 전용, HTTP `206` 영상 구간 탐색 |
-| **자동화 테스트 스위트** | **129 / 129 통과** | `gallery` **99개**(실제 헤드리스 Chrome 31항목 포함) · `native` **24개**(10스레드 NTFS 스트레스·`ffmpeg` HLS 리먹싱 포함) · 확장 JS **6개** |
+| **자동화 테스트 스위트** | **194 / 194 통과** | `gallery` **116개**(실제 헤드리스 Chrome 31항목 포함) · `native` **68개**(10스레드 NTFS 스트레스·`ffmpeg` HLS 리먹싱 포함) · 확장 JS **10개** |
 | **동시성·NTFS 안전성** | **오류 0건 · 잔여 `.tmp` 0건** | `INDEX_RWLOCK` + `REBUILD_MUTEX` + Windows 공유 위반 rename 재시도 |
 | **실사용 검증 규모** | **5,446장 · 영상 329개** | 단일 HTML 원자적 재생성 < 0.4초 |
 | **클라우드 / 계정 / 텔레메트리** | **없음 (Zero)** | 100% 로컬 SSD 저장 + 엄격한 HTTPS CDN 호스트 화이트리스트 |
