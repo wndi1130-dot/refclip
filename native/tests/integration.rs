@@ -856,6 +856,121 @@ fn concurrent_ntfs_stress_duplicate_race_and_stale_staging_cleanup() {
     assert!(!orphan.exists());
 }
 
+/// 설정 파일이 깨졌을 때 호스트가 조용히 기본 폴더로 흘러가지 않는지 검증한다.
+/// 사용자 실제 홈·수집 폴더를 건드리지 않도록 홈과 수집 폴더를 모두 임시 폴더로 준다.
+#[test]
+fn broken_config_file_fails_check_and_refuses_save_into_default_folder() {
+    let ws = TempWorkspace::new("bad_config");
+    let home = ws.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let default_collection = home.join("RefClip").join("collection");
+    let bad_cfg = ws.root.join("refclip.config.json");
+    fs::write(
+        &bad_cfg,
+        "{\n  \"collection_root\": \"D:\\\\col\",\n  \"serve_port\": 5191,\n}\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_refclip-host");
+    let out = Command::new(bin)
+        .arg("--check")
+        .env("REFCLIP_CONFIG", &bad_cfg)
+        .env("REFCLIP_COLLECTION_ROOT", &ws.collection)
+        .env("REFCLIP_ORIGINALS_ROOT", &ws.originals)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "--check must exit 1 on a broken config file, stdout: {stdout}"
+    );
+    let v: Value = serde_json::from_str(&stdout).expect("--check must print JSON");
+    assert_eq!(v["ok"], false);
+    // JSON 문자열은 백슬래시가 이스케이프되므로 파싱한 message 로 경로를 확인한다.
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&bad_cfg.display().to_string()),
+        "reason must name the config file: {stdout}"
+    );
+
+    // 저장 요청도 같은 이유로 거절되고 기본 폴더가 만들어지지 않아야 한다.
+    // 수집 폴더 환경변수를 주지 않아 기본값(임시 홈 아래 RefClip\collection)이 쓰이지 않는지 본다.
+    let mut child = Command::new(bin)
+        .env("REFCLIP_CONFIG", &bad_cfg)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    write_frame(
+        &mut stdin,
+        &json!({
+            "req_id": "bad-1",
+            "action": "save_item",
+            "platform": "x",
+            "source_url": "https://x.com/bad/status/1234567890123456",
+            "source_id": "1234567890123456",
+            "title": "must be refused",
+            "media": [{ "kind": "photo", "url": "https://evil.example.com/secret.jpg" }]
+        }),
+    )
+    .unwrap();
+    let raw = read_frame(&mut stdout).unwrap().expect("save reply frame");
+    let r: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["status"], "error");
+    assert!(
+        r["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&bad_cfg.display().to_string()),
+        "save refusal must name the config file: {r}"
+    );
+    drop(stdin);
+    let _ = child.wait();
+    assert!(
+        !default_collection.exists(),
+        "broken config must not create the default collection folder: {}",
+        default_collection.display()
+    );
+}
+
+#[test]
+fn list_sections_cli_exits_nonzero_on_failure() {
+    let ws = TempWorkspace::new("sections_fail");
+    let home = ws.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let bad_cfg = ws.root.join("refclip.config.json");
+    fs::write(&bad_cfg, "{ \"collection_root\": , }\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_refclip-host"))
+        .arg("--list-sections")
+        .env("REFCLIP_CONFIG", &bad_cfg)
+        .env("REFCLIP_COLLECTION_ROOT", &ws.collection)
+        .env("REFCLIP_ORIGINALS_ROOT", &ws.originals)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "--list-sections must exit 1 on failure, stdout: {stdout}"
+    );
+    let v: Value = serde_json::from_str(&stdout).expect("--list-sections must print JSON");
+    assert_eq!(v["ok"], false);
+}
+
 #[test]
 fn broken_stdout_exits_nonzero_even_while_stdin_stays_open() {
     // P2-R2-01: stdin 파이프를 열어 둔 상태에서 stdout 만 닫히면 호스트가 멈추지 않고 비정상 종료(exit!=0)해야 한다.

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -225,6 +226,18 @@ test("background sanitizeSaveItem and isGalleryBridgeSender enforce SSRF and ins
     target_section: "04_X",
     rebuild_html: true,
   });
+});
+
+test("popup.html disconnect hint uses the README install command, not a machine-specific path", () => {
+  const html = readFileSync(new URL("../src/popup.html", import.meta.url), "utf8");
+  assert.equal(
+    /[A-Za-z]:[\\/]/.test(html),
+    false,
+    "popup.html must not contain a drive-letter absolute path"
+  );
+  const cmd = html.match(/<code class="cmd">([^<]*)<\/code>/);
+  assert.ok(cmd, "popup.html must keep the install command line");
+  assert.equal(cmd[1].trim(), "powershell -ExecutionPolicy Bypass -File .\\install.ps1");
 });
 
 console.log(`All ${passed} extension JS tests passed!`);

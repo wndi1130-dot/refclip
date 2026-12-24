@@ -40,6 +40,9 @@ pub struct Config {
     pub default_pin_section: String,
     pub serve_port: u16,
     pub allow_loopback_http: bool,
+    /// 설정 파일을 읽거나 해석하지 못했을 때의 이유(파일 경로 + 원인).
+    /// 값이 있으면 요청 처리를 거절해 엉뚱한 기본 폴더에 쓰지 않는다.
+    pub config_error: Option<String>,
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -58,7 +61,7 @@ fn default_home_base() -> PathBuf {
     PathBuf::from("RefClip")
 }
 
-fn load_file_config() -> FileConfig {
+fn config_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(p) = env::var_os("REFCLIP_CONFIG").filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(p));
@@ -77,16 +80,38 @@ fn load_file_config() -> FileConfig {
             candidates.push(repo_root.join("refclip.config.json"));
         }
     }
+    candidates
+}
+
+/// 후보를 우선순위대로 훑어 **처음 존재하는** 설정 파일만 읽는다.
+/// 그 파일을 읽지 못하거나 JSON 이 틀리면 다른 후보나 기본값으로 넘어가지 않고 오류로 남긴다.
+fn load_file_config_from(candidates: &[PathBuf]) -> (FileConfig, Option<String>) {
     for cand in candidates {
-        if cand.is_file() {
-            if let Ok(text) = fs::read_to_string(&cand) {
-                if let Ok(parsed) = serde_json::from_str::<FileConfig>(&text) {
-                    return parsed;
-                }
-            }
+        if !cand.is_file() {
+            continue;
         }
+        let text = match fs::read_to_string(cand) {
+            Ok(text) => text,
+            Err(e) => {
+                let reason = format!("설정 파일을 읽지 못했습니다 {}: {e}", cand.display());
+                return (FileConfig::default(), Some(reason));
+            }
+        };
+        // 메모장이 붙이는 UTF-8 BOM 을 JSON 파서가 거부하므로 먼저 떼어 낸다.
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text.as_str());
+        return match serde_json::from_str::<FileConfig>(body) {
+            Ok(parsed) => (parsed, None),
+            Err(e) => {
+                let reason = format!("설정 파일 JSON 해석 실패 {}: {e}", cand.display());
+                (FileConfig::default(), Some(reason))
+            }
+        };
     }
-    FileConfig::default()
+    (FileConfig::default(), None)
+}
+
+fn load_file_config() -> (FileConfig, Option<String>) {
+    load_file_config_from(&config_candidates())
 }
 
 fn bin_name(base: &str) -> String {
@@ -148,7 +173,7 @@ fn detect_companion_bin(env_key: &str, cfg_val: Option<&str>, base_name: &str) -
 
 impl Config {
     pub fn from_env() -> Self {
-        let fcfg = load_file_config();
+        let (fcfg, config_error) = load_file_config();
         let home_base = default_home_base();
         let collection_root = resolve_path(
             "REFCLIP_COLLECTION_ROOT",
@@ -204,11 +229,12 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_PIN_SECTION.to_string()),
             serve_port,
             allow_loopback_http,
+            config_error,
         }
     }
 
     pub fn for_test(collection_root: PathBuf, originals_root: PathBuf) -> Self {
-        let fcfg = load_file_config();
+        let (fcfg, _) = load_file_config();
         let archive_dir = originals_root.join("refclip");
         Self {
             collection_root,
@@ -229,6 +255,7 @@ impl Config {
             default_pin_section: DEFAULT_PIN_SECTION.to_string(),
             serve_port: DEFAULT_SERVE_PORT,
             allow_loopback_http: true,
+            config_error: None,
         }
     }
 
@@ -317,10 +344,102 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
+    fn temp_config_dir(tag: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("refclip_cfg_{tag}_{}_{nanos}", std::process::id());
+        let dir = env::temp_dir().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn civil_epoch_and_leap() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19782), (2024, 2, 29));
         assert_eq!(civil_from_days(19783), (2024, 3, 1));
+    }
+
+    #[test]
+    fn load_file_config_accepts_utf8_bom() {
+        let dir = temp_config_dir("bom");
+        let path = dir.join("refclip.config.json");
+        fs::write(
+            &path,
+            "\u{feff}{\"collection_root\": \"D:\\\\col\", \"serve_port\": 5300}\n",
+        )
+        .unwrap();
+        let (cfg, err) = load_file_config_from(std::slice::from_ref(&path));
+        assert!(
+            err.is_none(),
+            "BOM must not be reported as an error: {err:?}"
+        );
+        assert_eq!(cfg.collection_root.as_deref(), Some("D:\\col"));
+        assert_eq!(cfg.serve_port, Some(5300));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_file_config_reports_broken_json_with_path_and_position() {
+        let dir = temp_config_dir("broken");
+        let path = dir.join("refclip.config.json");
+        fs::write(
+            &path,
+            "{\n  \"collection_root\": \"D:\\\\col\",\n  \"serve_port\": 5191,\n}\n",
+        )
+        .unwrap();
+        let (cfg, err) = load_file_config_from(std::slice::from_ref(&path));
+        let err = err.expect("trailing comma must be reported, not silently ignored");
+        assert!(err.contains(&path.display().to_string()), "reason: {err}");
+        assert!(err.contains("line"), "reason must carry a line: {err}");
+        assert!(err.contains("column"), "reason must carry a column: {err}");
+        assert!(cfg.collection_root.is_none(), "no partial parse is kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_file_config_loads_valid_file() {
+        let dir = temp_config_dir("valid");
+        let path = dir.join("refclip.config.json");
+        fs::write(
+            &path,
+            "{\"collection_root\": \"D:\\\\col\", \"originals_root\": \"D:\\\\orig\"}\n",
+        )
+        .unwrap();
+        let (cfg, err) = load_file_config_from(std::slice::from_ref(&path));
+        assert!(err.is_none(), "valid file must not error: {err:?}");
+        assert_eq!(cfg.collection_root.as_deref(), Some("D:\\col"));
+        assert_eq!(cfg.originals_root.as_deref(), Some("D:\\orig"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_file_config_without_any_file_is_default_and_error_free() {
+        let dir = temp_config_dir("missing");
+        let missing = dir.join("nope").join("refclip.config.json");
+        let (cfg, err) = load_file_config_from(&[missing]);
+        assert!(err.is_none(), "absent config file is not an error: {err:?}");
+        assert!(cfg.collection_root.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_file_config_does_not_fall_through_past_first_existing_file() {
+        let dir = temp_config_dir("first_broken");
+        let first = dir.join("refclip.config.json");
+        let second = dir.join("fallback.json");
+        fs::write(&first, "{ \"collection_root\": , }\n").unwrap();
+        fs::write(&second, "{\"collection_root\": \"D:\\\\good\"}\n").unwrap();
+        let (cfg, err) = load_file_config_from(&[first.clone(), second]);
+        let err = err.expect("broken first candidate must stop the search");
+        assert!(err.contains(&first.display().to_string()), "reason: {err}");
+        assert!(
+            cfg.collection_root.is_none(),
+            "must not use the next candidate"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
