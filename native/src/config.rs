@@ -99,6 +99,10 @@ fn load_file_config_from(candidates: &[PathBuf]) -> (FileConfig, Option<String>)
         };
         // 메모장이 붙이는 UTF-8 BOM 을 JSON 파서가 거부하므로 먼저 떼어 낸다.
         let body = text.strip_prefix('\u{feff}').unwrap_or(text.as_str());
+        // 빈 파일은 아직 아무것도 정하지 않은 것이다. 틀린 설정으로 보지 않는다.
+        if body.trim().is_empty() {
+            continue;
+        }
         return match serde_json::from_str::<FileConfig>(body) {
             Ok(parsed) => (parsed, None),
             Err(e) => {
@@ -413,6 +417,22 @@ mod tests {
         assert!(err.is_none(), "valid file must not error: {err:?}");
         assert_eq!(cfg.collection_root.as_deref(), Some("D:\\col"));
         assert_eq!(cfg.originals_root.as_deref(), Some("D:\\orig"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_file_config_treats_a_blank_file_as_not_configured() {
+        let dir = temp_config_dir("blank");
+        let path = dir.join("refclip.config.json");
+        for text in ["", "\r\n", "\u{feff}\n"] {
+            fs::write(&path, text).unwrap();
+            let (cfg, err) = load_file_config_from(std::slice::from_ref(&path));
+            assert!(
+                err.is_none(),
+                "blank file must not block saving: {text:?} {err:?}"
+            );
+            assert!(cfg.collection_root.is_none());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

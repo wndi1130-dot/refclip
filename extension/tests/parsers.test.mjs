@@ -240,4 +240,40 @@ test("popup.html disconnect hint uses the README install command, not a machine-
   assert.equal(cmd[1].trim(), "powershell -ExecutionPolicy Bypass -File .\\install.ps1");
 });
 
+// 호스트는 시작할 때 한 번만 설정을 읽는다. 오류 뒤에 같은 연결을 다시 쓰면 고친 설정이 영영 안 보인다.
+{
+  let hosts = 0;
+  let fixed = false;
+  const connectNative = () => {
+    hosts++;
+    const ok = fixed;
+    let onMessage;
+    return {
+      onMessage: { addListener: (fn) => (onMessage = fn) },
+      onDisconnect: { addListener: () => {} },
+      disconnect: () => {},
+      postMessage: ({ req_id }) =>
+        queueMicrotask(() =>
+          onMessage(ok ? { ok, req_id, data: {} } : { ok, req_id, message: "설정 오류: trailing comma at line 3" })
+        ),
+    };
+  };
+  globalThis.chrome = { runtime: { connectNative } };
+  const [first, second] = await Promise.all([bg.sendNative({ action: "ping" }), bg.sendNative({ action: "ping" })]);
+  fixed = true;
+  const third = await bg.sendNative({ action: "ping" });
+  test("a fixed config is read by a fresh host after a config error", () => {
+    assert.equal(first.ok, false);
+    assert.equal(second.ok, false);
+    assert.equal(third.ok, true);
+    assert.equal(hosts, 2, "in-flight requests share one host, the next one starts a new host");
+  });
+
+  const denied = await bg.verifyGallerySession({}, {}, async () => ({ ok: false, message: "설정 오류: bad.json" }));
+  test("the gallery shows the config error instead of an origin error", () => {
+    assert.deepEqual(denied, { ok: false, message: "설정 오류: bad.json" });
+  });
+  delete globalThis.chrome;
+}
+
 console.log(`All ${passed} extension JS tests passed!`);
