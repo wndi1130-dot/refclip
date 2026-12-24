@@ -81,7 +81,7 @@ function pickBestSniffedStreams(tabId, hostFilter, maxAgeMs = 45_000, requiredMe
   return { mp4, hls };
 }
 
-if (chrome.webRequest?.onBeforeRequest) {
+if (typeof chrome !== "undefined" && chrome.webRequest?.onBeforeRequest) {
   chrome.webRequest.onBeforeRequest.addListener(
     (details) => {
       if (details.tabId < 0) return;
@@ -97,9 +97,11 @@ if (chrome.webRequest?.onBeforeRequest) {
   );
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  sniffedStreams.delete(tabId);
-});
+if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    sniffedStreams.delete(tabId);
+  });
+}
 
 function ensurePort() {
   if (nativePort) return nativePort;
@@ -184,6 +186,256 @@ async function sendNative(payload, timeoutMs = 180_000) {
 
 function sectionForPlatform(platform) {
   return platform === "pinterest" ? DEFAULT_SECTIONS.pinterest : DEFAULT_SECTIONS.x;
+}
+
+// --- 메시지 발신자 검증 (P1-04) ---
+// 갤러리 브릿지가 보내는 4개 동작만 루프백 갤러리 출처에서 허용한다.
+const GALLERY_ACTIONS = new Set(["MOVE_ITEMS", "LIST_UNCLASSIFIED", "REBUILD_GALLERY", "PING"]);
+const GALLERY_DEFAULT_PORT = 5191;
+
+function isSameExtensionSender(sender) {
+  // 다른 확장 프로그램·웹 페이지가 우리 런타임 메시지 핸들러를 쓰지 못하게 한다.
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  // sender.url(없으면 tab.url)이 우리 확장 자신이면 OK. content script 는 tab.id 가 있다.
+  return true;
+}
+
+/** 로컬 파일 URL 경로와 설정된 collection_root 비교용 정규화. */
+function normalizeFsPath(p) {
+  let s = String(p || "").trim().replace(/\\/g, "/");
+  if (/^\/[A-Za-z]:\//.test(s)) s = s.slice(1);
+  s = s.replace(/\/+$/, "");
+  if (/^[A-Za-z]:\//.test(s)) s = s.toLowerCase();
+  return s;
+}
+
+function isRootGalleryPathname(pathname) {
+  try {
+    const dec = decodeURIComponent(String(pathname || ""));
+    return dec === "/" || dec === "/index.html" || dec === "/00_모아보기.html";
+  } catch {
+    return false;
+  }
+}
+
+/** 갤러리 브릿지 요청을 보낼 수 있는 출처인가: 루프백 루트 갤러리(`http://127.0.0.1|localhost:<port>/(|index.html|00_모아보기.html)`)
+ *  또는 설치 폴더(`<collection_root>/00_모아보기.html`)의 `file://` 갤러리. 임의 경로와 인터넷 출처는 전부 거부한다. */
+function isGalleryBridgeSender(sender, port, collectionRoot = "") {
+  if (sender?.frameId != null && sender.frameId !== 0) return false;
+  // 탭이 없는 발신자는 확장 자신의 페이지(chrome-extension:// popup 등)만 허용한다.
+  if (!sender?.tab) {
+    if (sender?.url) {
+      try {
+        return new URL(sender.url).protocol === "chrome-extension:";
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  const tabUrl = sender?.tab?.url || "";
+  if (!tabUrl) return false;
+  let u;
+  try {
+    u = new URL(tabUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol === "http:") {
+    const host = u.hostname;
+    if (host !== "127.0.0.1" && host !== "localhost") return false;
+    // 설정된 실제 갤러리 포트 및 승인된 루트 갤러리 경로와 정확히 일치해야 한다 (`P1-R2-04`).
+    const expected = Number(port);
+    if (!Number.isInteger(expected) || expected < 1 || expected > 65535) return false;
+    if (Number(u.port) !== expected) return false;
+    if (!isRootGalleryPathname(u.pathname)) return false;
+    if (sender?.url) {
+      try {
+        const su = new URL(sender.url);
+        if (
+          su.protocol !== "http:" ||
+          (su.hostname !== "127.0.0.1" && su.hostname !== "localhost") ||
+          Number(su.port) !== expected ||
+          !isRootGalleryPathname(su.pathname)
+        ) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (u.protocol === "file:") {
+    if (!collectionRoot || u.hostname) return false;
+    // 설치된 collection_root 안의 `00_모아보기.html` 정확한 파일 경로만 허용한다.
+    const docUrl = sender?.url || "";
+    const pageUrl = docUrl || tabUrl;
+    try {
+      const p = new URL(pageUrl);
+      // P1-R2-04: host가 비어 있는 로컬 file:/// 경로만 허용한다(UNC/원격 host file:// 차단).
+      if (p.protocol !== "file:" || p.hostname) return false;
+      let path = p.pathname;
+      try {
+        path = decodeURIComponent(path);
+      } catch {
+        return false;
+      }
+      const normActual = normalizeFsPath(path);
+      const normExpected = normalizeFsPath(`${collectionRoot}/00_모아보기.html`);
+      return normActual === normExpected;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+async function verifyGallerySession(sender, msg, nativeCaller = sendNative) {
+  let info;
+  try {
+    info = await nativeCaller({ action: "ping" }, 5_000);
+  } catch {
+    return { ok: false, message: "Native Host 설정을 확인할 수 없습니다" };
+  }
+  const port = info?.data?.serve_port;
+  const collectionRoot = info?.data?.collection_root || "";
+  if (!isGalleryBridgeSender(sender, port, collectionRoot)) {
+    return { ok: false, message: "허용되지 않는 갤러리 출처" };
+  }
+  if (!sender?.tab) {
+    return { ok: true };
+  }
+  let u;
+  try {
+    u = new URL(sender.tab.url || "");
+  } catch {
+    return { ok: false, message: "허용되지 않는 갤러리 URL" };
+  }
+  if (u.protocol === "http:") {
+    // P1-R2-04: 메시지 포트 일치 + Native Host 디스크 비밀 및 챌린지 기반 서버 신원 검증.
+    const msgPort = Number(msg?.refclip_port);
+    if (!Number.isInteger(msgPort) || msgPort !== Number(port)) {
+      return { ok: false, message: "갤러리 포트 불일치" };
+    }
+    const token = typeof msg?.refclip_session === "string" ? msg.refclip_session.trim() : "";
+    if (!token || !/^[0-9a-f]{16,128}$/i.test(token)) {
+      return { ok: false, message: "갤러리 세션 토큰이 없습니다" };
+    }
+    try {
+      const verifyRes = await nativeCaller(
+        { action: "verify_gallery_session", session_token: token, port: msgPort },
+        5_000
+      );
+      if (!verifyRes?.ok || !verifyRes?.data?.verified) {
+        return { ok: false, message: verifyRes?.message || "갤러리 세션 토큰 검증 실패" };
+      }
+    } catch {
+      return { ok: false, message: "로컬 갤러리 서버 인증에 실패했습니다" };
+    }
+  }
+  return { ok: true };
+}
+
+/** 저장 요청 payload 정리: 플랫폼·source_id·media(최대 24건)만 남기고 미디어는 CDN https 만 허용 (`P2-R2-04`). */
+const SAVE_PLATFORMS = new Set(["x", "pinterest"]);
+const SAVE_MAX_MEDIA = 24;
+const SAVE_MEDIA_KINDS = new Set(["photo", "video", "animated_gif"]);
+const CDN_HOSTS = new Set([
+  "pbs.twimg.com",
+  "video.twimg.com",
+  "abs.twimg.com",
+  "i.pinimg.com",
+  "v.pinimg.com",
+  "v1.pinimg.com",
+  "videos.pinimg.com",
+]);
+
+function safeHttpsUrl(value) {
+  if (typeof value !== "string" || !value) return "";
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:" || u.username || u.password) return "";
+    return u.toString();
+  } catch {
+    return "";
+  }
+}
+
+function safeCdnHttpsUrl(value) {
+  const clean = safeHttpsUrl(value);
+  if (!clean) return "";
+  try {
+    const u = new URL(clean);
+    if (u.port) return "";
+    return CDN_HOSTS.has(u.hostname.toLowerCase()) ? clean : "";
+  } catch {
+    return "";
+  }
+}
+
+function sanitizeSaveItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const platform = SAVE_PLATFORMS.has(raw.platform) ? raw.platform : "";
+  if (!platform) return null;
+  const sourceId = typeof raw.source_id === "string" ? raw.source_id.slice(0, 32) : "";
+  if (sourceId && !/^[A-Za-z0-9_-]{1,32}$/.test(sourceId)) return null;
+  const sourceUrl = safeHttpsUrl(raw.source_url);
+  if (!sourceId && !sourceUrl) return null;
+  const mediaIn = Array.isArray(raw.media) ? raw.media.slice(0, SAVE_MAX_MEDIA) : [];
+  const media = [];
+  for (const m of mediaIn) {
+    const url = safeCdnHttpsUrl(m?.url);
+    const hls = safeCdnHttpsUrl(m?.hls_url) || null;
+    if (!url && !hls) continue;
+    const kind = SAVE_MEDIA_KINDS.has(m?.kind) ? m.kind : "photo";
+    media.push({
+      kind,
+      url,
+      fallback_urls: Array.isArray(m?.fallback_urls)
+        ? m.fallback_urls.map(safeCdnHttpsUrl).filter(Boolean).slice(0, 4)
+        : [],
+      hls_url: hls,
+      poster_url: safeCdnHttpsUrl(m?.poster_url) || null,
+    });
+  }
+  return {
+    platform,
+    source_id: sourceId,
+    source_url: sourceUrl,
+    author: typeof raw.author === "string" ? raw.author.slice(0, 128) : "",
+    title: typeof raw.title === "string" ? raw.title.slice(0, 2048) : "",
+    media,
+    force: raw.force === true,
+    expect_video: raw.expect_video === true,
+    video_media_id: typeof raw.video_media_id === "string" ? raw.video_media_id.slice(0, 32) : "",
+    poster_url: safeCdnHttpsUrl(raw.poster_url) || null,
+    is_detail_page: raw.is_detail_page === true,
+    needs_bg_tab: raw.needs_bg_tab === true,
+  };
+}
+
+/** P2-R2-04: 스니핑·폴백 재조립 후 Native Host 전달 직전 모든 미디어 URL을 CDN https 로 재검증한다. */
+function enforceNativeCdnMedia(payload) {
+  const list = Array.isArray(payload?.media) ? payload.media.slice(0, SAVE_MAX_MEDIA) : [];
+  const cleaned = [];
+  for (const m of list) {
+    const url = safeCdnHttpsUrl(m?.url);
+    const hls = safeCdnHttpsUrl(m?.hls_url) || null;
+    if (!url && !hls) continue;
+    const kind = SAVE_MEDIA_KINDS.has(m?.kind) ? m.kind : "photo";
+    cleaned.push({
+      kind,
+      url,
+      fallback_urls: Array.isArray(m?.fallback_urls)
+        ? m.fallback_urls.map(safeCdnHttpsUrl).filter(Boolean).slice(0, 4)
+        : [],
+      hls_url: hls,
+      poster_url: safeCdnHttpsUrl(m?.poster_url) || null,
+    });
+  }
+  payload.media = cleaned;
+  return payload;
 }
 
 function isSupportedTabUrl(url) {
@@ -323,7 +575,7 @@ async function saveSingleItem(rawPayload, senderTabId, rebuildHtml = true) {
   payload.rebuild_html = rebuildHtml;
 
   const videoMediaId = payload.video_media_id || "";
-  const posterHint = payload.poster_url || null;
+  const posterHint = safeCdnHttpsUrl(payload.poster_url) || null;
   if (
     payload.expect_video &&
     (!payload.media || payload.media.every((m) => m.kind === "photo")) &&
@@ -339,28 +591,36 @@ async function saveSingleItem(rawPayload, senderTabId, rebuildHtml = true) {
         videoMediaId
       );
       if (mp4 || hls) {
-        payload.media = [
-          {
-            kind: "video",
-            url: mp4,
-            fallback_urls: [],
-            hls_url: hls,
-            poster_url: posterHint || payload.media?.[0]?.url || null,
-          },
-        ];
+        const cleanMp4 = safeCdnHttpsUrl(mp4);
+        const cleanHls = safeCdnHttpsUrl(hls) || null;
+        if (cleanMp4 || cleanHls) {
+          payload.media = [
+            {
+              kind: "video",
+              url: cleanMp4,
+              fallback_urls: [],
+              hls_url: cleanHls,
+              poster_url: posterHint || safeCdnHttpsUrl(payload.media?.[0]?.url) || null,
+            },
+          ];
+        }
       }
     } else if (payload.platform === "pinterest" && payload.is_detail_page) {
       const { mp4, hls } = pickBestSniffedStreams(senderTabId, "pinimg.com/videos/", 30_000, "");
       if (mp4 || hls) {
-        payload.media = [
-          {
-            kind: "video",
-            url: mp4,
-            fallback_urls: [],
-            hls_url: hls,
-            poster_url: posterHint || payload.media?.[0]?.url || null,
-          },
-        ];
+        const cleanMp4 = safeCdnHttpsUrl(mp4);
+        const cleanHls = safeCdnHttpsUrl(hls) || null;
+        if (cleanMp4 || cleanHls) {
+          payload.media = [
+            {
+              kind: "video",
+              url: cleanMp4,
+              fallback_urls: [],
+              hls_url: cleanHls,
+              poster_url: posterHint || safeCdnHttpsUrl(payload.media?.[0]?.url) || null,
+            },
+          ];
+        }
       }
     }
   }
@@ -371,6 +631,7 @@ async function saveSingleItem(rawPayload, senderTabId, rebuildHtml = true) {
   delete payload.video_media_id;
   delete payload.poster_url;
   delete payload.is_detail_page;
+  enforceNativeCdnMedia(payload);
 
   let res = null;
   if (!needsBgTab) {
@@ -385,17 +646,33 @@ async function saveSingleItem(rawPayload, senderTabId, rebuildHtml = true) {
       payload.source_id
     );
     if (bgExtracted && Array.isArray(bgExtracted.media) && bgExtracted.media.length > 0) {
-      const enriched = {
+      // P1-05: 백그라운드 탭 추출 미디어도 메인 payload 와 동일하게 sanitizeSaveItem() 으로 재검증한다.
+      const reSanitized = sanitizeSaveItem({
         ...payload,
         author: bgExtracted.author || payload.author || "",
         title: bgExtracted.title || payload.title || "",
         media: bgExtracted.media,
+      });
+      if (!reSanitized) {
+        return res || { ok: false, status: "error", message: "유효하지 않은 백그라운드 미디어 정보입니다" };
+      }
+      const enriched = {
+        ...reSanitized,
+        section: payload.section,
+        rebuild_html: payload.rebuild_html,
       };
+      delete enriched.expect_video;
+      delete enriched.needs_bg_tab;
+      delete enriched.video_media_id;
+      delete enriched.poster_url;
+      delete enriched.is_detail_page;
+      enforceNativeCdnMedia(enriched);
       return sendNative({ action: "save_item", ...enriched }, 240_000);
     }
   }
 
   if (!res) {
+    enforceNativeCdnMedia(payload);
     res = await sendNative({ action: "save_item", ...payload }, 240_000);
   }
   return res;
@@ -454,20 +731,26 @@ function createContextMenus() {
   });
 }
 
-chrome.runtime.onInstalled.addListener(createContextMenus);
-chrome.runtime.onStartup.addListener(createContextMenus);
+if (typeof chrome !== "undefined" && chrome.runtime?.onInstalled) {
+  chrome.runtime.onInstalled.addListener(createContextMenus);
+  chrome.runtime.onStartup.addListener(createContextMenus);
+}
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === "refclip-start-picker") {
-    triggerPickerOnTab(tab).catch(() => {});
-  }
-});
+if (typeof chrome !== "undefined" && chrome.contextMenus?.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId === "refclip-start-picker") {
+      triggerPickerOnTab(tab).catch(() => {});
+    }
+  });
+}
 
-chrome.commands.onCommand.addListener(async (command) => {
-  if (command !== "save-current-page") return;
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tab) triggerPickerOnTab(tab).catch(() => {});
-});
+if (typeof chrome !== "undefined" && chrome.commands?.onCommand) {
+  chrome.commands.onCommand.addListener(async (command) => {
+    if (command !== "save-current-page") return;
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab) triggerPickerOnTab(tab).catch(() => {});
+  });
+}
 
 let inFlightSaves = 0;
 let needsRebuild = false;
@@ -499,8 +782,21 @@ function scheduleDebouncedRebuild() {
   }, 650);
 }
 
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // 발신자는 반드시 우리 확장(우리 content script·popup)이어야 한다.
+  if (!isSameExtensionSender(sender)) {
+    sendResponse({ ok: false, status: "error", message: "허용되지 않는 발신자" });
+    return false;
+  }
   (async () => {
+    // 갤러리 브릿지 동작은 실제 설치된 포트·경로·라이브 세션 토큰이 모두 검증된 경우만 허용한다.
+    if (GALLERY_ACTIONS.has(msg?.type)) {
+      const auth = await verifyGallerySession(sender, msg);
+      if (!auth.ok) {
+        return { ok: false, status: "error", message: auth.message || "허용되지 않는 갤러리 출처" };
+      }
+    }
     switch (msg?.type) {
       case "PING":
         return sendNative({ action: "ping" }, 10_000);
@@ -527,8 +823,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // 여러 건을 연속 클릭할 때는 HTML 재생성을 마지막 1회로 병합해 중복 실행·지연 0화!
         inFlightSaves++;
         try {
+          const payload = sanitizeSaveItem(msg.payload);
+          if (!payload) {
+            return { ok: false, status: "error", message: "잘못된 저장 요청입니다" };
+          }
           const deferHtml = inFlightSaves > 1 || needsRebuild;
-          const res = await saveSingleItem(msg.payload || {}, sender.tab?.id, !deferHtml);
+          const res = await saveSingleItem(payload, sender.tab?.id, !deferHtml);
           if (res?.ok && res.status === "saved") {
             if (deferHtml || !res.data?.gallery_rebuilt) {
               scheduleDebouncedRebuild();
@@ -546,7 +846,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
       case "SAVE_BATCH": {
-        const items = Array.isArray(msg.items) ? msg.items : [];
+        const rawItems = Array.isArray(msg.items) ? msg.items.slice(0, 50) : [];
+        const items = rawItems.map(sanitizeSaveItem).filter(Boolean);
         if (items.length === 0) {
           return { ok: false, status: "error", message: "선택된 항목이 없습니다" };
         }
@@ -657,3 +958,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     );
   return true;
 });
+}
+
+// Node 단위 테스트용 순수 헬퍼(서비스 워커에는 `module` 이 없다).
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    isSameExtensionSender,
+    isGalleryBridgeSender,
+    verifyGallerySession,
+    normalizeFsPath,
+    sanitizeSaveItem,
+    safeHttpsUrl,
+    safeCdnHttpsUrl,
+    GALLERY_ACTIONS,
+  };
+}

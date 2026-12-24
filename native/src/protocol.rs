@@ -126,6 +126,14 @@ pub enum Request {
         #[serde(default)]
         rebuild_html: Option<bool>,
     },
+    VerifyGallerySession {
+        #[serde(default)]
+        req_id: String,
+        #[serde(default)]
+        session_token: String,
+        #[serde(default)]
+        port: Option<u16>,
+    },
 }
 
 impl Request {
@@ -139,7 +147,8 @@ impl Request {
             | Request::OpenGallery { req_id, .. }
             | Request::RebuildGallery { req_id }
             | Request::ListUnclassified { req_id }
-            | Request::MoveItems { req_id, .. } => req_id,
+            | Request::MoveItems { req_id, .. }
+            | Request::VerifyGallerySession { req_id, .. } => req_id,
         }
     }
 }
@@ -239,6 +248,16 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(payload))
 }
 
+/// 나가는 응답이 상한을 넘었을 때 대신 보내는 축약 오류 코드.
+pub const RESPONSE_TOO_LARGE: &str = "RESPONSE_TOO_LARGE";
+
+fn write_payload<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
+    let len = (bytes.len() as u32).to_le_bytes();
+    writer.write_all(&len)?;
+    writer.write_all(bytes)?;
+    writer.flush()
+}
+
 /// 4바이트 리틀엔디언 길이 접두 + UTF-8 JSON 본문을 쓴다.
 pub fn write_frame<W: Write>(writer: &mut W, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)
@@ -252,10 +271,50 @@ pub fn write_frame<W: Write>(writer: &mut W, value: &impl Serialize) -> io::Resu
             ),
         ));
     }
-    let len = (bytes.len() as u32).to_le_bytes();
-    writer.write_all(&len)?;
-    writer.write_all(&bytes)?;
-    writer.flush()
+    write_payload(writer, &bytes)
+}
+
+/// `MAX_OUTGOING_BYTES` 를 절대 넘지 않는 축약 오류 프레임 본문.
+///
+/// `req_id` 를 잘라 넣어 극단적으로 긴 요청 ID 에서도 상한 아래로 보장한다.
+fn compact_too_large_frame(req_id: &str, original_bytes: usize) -> serde_json::Value {
+    let rid: String = req_id.chars().take(256).collect();
+    serde_json::json!({
+        "req_id": rid,
+        "ok": false,
+        "status": "error",
+        "error": RESPONSE_TOO_LARGE,
+        "message": format!(
+            "응답이 Native Messaging 상한({MAX_OUTGOING_BYTES} bytes)을 넘어 축약했습니다 (원래 {original_bytes} bytes)"
+        ),
+    })
+}
+
+/// 응답 프레임을 보낸다. **상한을 넘는 응답을 조용히 버리지 않는다.**
+///
+/// 1) 정상 크기면 그대로 전송한다.
+/// 2) `MAX_OUTGOING_BYTES` 를 넘으면 목록/항목 데이터를 담지 않은
+///    `{ ok: false, status: "error", error: "RESPONSE_TOO_LARGE", ... }` 축약 프레임으로
+///    대체해, 확장이 항상 응답을 받고 실패 원인을 알 수 있게 한다.
+pub fn write_response<W: Write>(writer: &mut W, resp: &Response) -> io::Result<()> {
+    let bytes = serde_json::to_vec(resp)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if bytes.len() <= MAX_OUTGOING_BYTES {
+        return write_payload(writer, &bytes);
+    }
+    let original_len = bytes.len();
+    let compact = compact_too_large_frame(&resp.req_id, original_len);
+    let compact_bytes = serde_json::to_vec(&compact)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    debug_assert!(compact_bytes.len() <= MAX_OUTGOING_BYTES);
+    if compact_bytes.len() > MAX_OUTGOING_BYTES {
+        // 이 경로는 도달 불가능하지만, 방어적으로 req_id 없는 최소 프레임을 쓴다.
+        let minimal = compact_too_large_frame("", original_len);
+        let minimal_bytes = serde_json::to_vec(&minimal)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        return write_payload(writer, &minimal_bytes);
+    }
+    write_payload(writer, &compact_bytes)
 }
 
 #[cfg(test)]
@@ -282,6 +341,68 @@ mod tests {
             Some("저장 완료: 04_X_글_대표이미지")
         );
         assert!(read_frame(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_response_falls_back_to_compact_error_frame() {
+        // 1 MiB 를 확실히 넘는 목록 데이터
+        let huge: Vec<String> = (0..200_000).map(|i| format!("row-{i:08}")).collect();
+        let resp = Response::ok(
+            "req-huge",
+            "ok",
+            "거대 목록",
+            serde_json::json!({ "items": huge }),
+        );
+        let mut buf = Vec::new();
+        write_response(&mut buf, &resp).unwrap();
+        assert!(
+            buf.len() <= MAX_OUTGOING_BYTES + 4,
+            "frame must stay under the limit: {} bytes",
+            buf.len()
+        );
+        // 프레임 자체를 다시 읽어 구조화 오류인지 확인한다.
+        let mut cur = Cursor::new(buf);
+        let raw = read_frame(&mut cur).unwrap().unwrap();
+        assert!(raw.len() <= MAX_OUTGOING_BYTES);
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["error"], RESPONSE_TOO_LARGE);
+        assert_eq!(v["req_id"], "req-huge");
+        assert!(v["message"].as_str().unwrap().contains("상한"));
+    }
+
+    #[test]
+    fn oversized_response_with_giant_req_id_stays_under_limit() {
+        let giant_req_id = "x".repeat(2 * 1024 * 1024);
+        let huge = "y".repeat(2 * 1024 * 1024);
+        let resp = Response::ok(
+            giant_req_id,
+            "ok",
+            "거대 메시지",
+            serde_json::json!({ "blob": huge }),
+        );
+        let mut buf = Vec::new();
+        write_response(&mut buf, &resp).unwrap();
+        assert!(buf.len() <= MAX_OUTGOING_BYTES + 4);
+        let mut cur = Cursor::new(buf);
+        let raw = read_frame(&mut cur).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["error"], RESPONSE_TOO_LARGE);
+        assert!(v["req_id"].as_str().unwrap().chars().count() <= 256);
+    }
+
+    #[test]
+    fn small_response_is_written_verbatim() {
+        let resp = Response::err("r1", "boom");
+        let mut buf = Vec::new();
+        write_response(&mut buf, &resp).unwrap();
+        let mut cur = Cursor::new(buf);
+        let raw = read_frame(&mut cur).unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["message"], "boom");
+        assert!(v.get("error").is_none());
     }
 
     #[test]

@@ -177,6 +177,55 @@ fn 두번_돌려도_덮어쓰지_않는다() {
 }
 
 #[test]
+fn 대상_폴더를_벗어나는_원본목록은_오류다() {
+    let root = temp_root("탈출");
+    let (judge, _map, dest) = setup(&root);
+    let src_file = root.join("원본 폴더").join("a.jpg");
+    // 하위 폴더 칸에 `..` 를 넣어 대상 뿌리 밖으로 밀어내려는 시도.
+    let evil_map = root.join("evil.tsv");
+    fs::write(&evil_map, format!("a\t{}\t../../밖\n", src_file.display())).expect("원본목록");
+    fs::write(judge.join("판정_x.tsv"), "a\t가\tA\t\n").expect("판정");
+    let (ok, _stdout, stderr) = run_bin(&[
+        "--judge-dir",
+        &judge.display().to_string(),
+        "--source-map",
+        &evil_map.display().to_string(),
+        "--dest",
+        &dest.display().to_string(),
+    ]);
+    assert!(!ok, "대상 밖 경로는 거부해야 한다: {stderr}");
+    assert!(stderr.contains("안전하지 않은 대상 하위 폴더"), "{stderr}");
+    assert!(!root.join("밖").exists(), "뿌리 밖에 파일이 생기면 안 된다");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn 이미_있는_대상_파일은_덮어쓰지_않는다() {
+    let root = temp_root("덮어쓰기");
+    let (judge, map, dest) = setup(&root);
+    fs::write(judge.join("판정_x.tsv"), "a\t가\tA\t\n").expect("판정");
+    let existing = dest.join("05_아카이브").join("가-A.jpg");
+    fs::create_dir_all(existing.parent().unwrap()).expect("폴더");
+    fs::write(&existing, b"OLD-CONTENT").expect("기존 파일");
+    let (ok, stdout, stderr) = run_bin(&[
+        "--judge-dir",
+        &judge.display().to_string(),
+        "--source-map",
+        &map.display().to_string(),
+        "--dest",
+        &dest.display().to_string(),
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("건너뜀: 1건"), "{stdout}");
+    assert_eq!(
+        fs::read(&existing).expect("읽기"),
+        b"OLD-CONTENT",
+        "create_new 는 기존 파일을 절대 덮어쓰지 않는다"
+    );
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn 판정이_비면_오류로_끝난다() {
     let root = temp_root("빈판정");
     let (judge, map, dest) = setup(&root);
@@ -190,5 +239,93 @@ fn 판정이_비면_오류로_끝난다() {
     ]);
     assert!(!ok);
     assert!(stderr.contains("판정 줄이 하나도 없습니다"), "{stderr}");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn 원본목록_하위폴더_끝공백은_트림으로_숨기지_않고_거부한다() {
+    let root = temp_root("끝공백");
+    let (judge, _map, dest) = setup(&root);
+    let src_file = root.join("원본 폴더").join("a.jpg");
+    let bad_map = root.join("trailing_space.tsv");
+    fs::write(&bad_map, format!("a\t{}\tbad \n", src_file.display())).expect("원본목록");
+    fs::write(judge.join("판정_x.tsv"), "a\t가\tA\t\n").expect("판정");
+    let (ok, _stdout, stderr) = run_bin(&[
+        "--judge-dir",
+        &judge.display().to_string(),
+        "--source-map",
+        &bad_map.display().to_string(),
+        "--dest",
+        &dest.display().to_string(),
+    ]);
+    assert!(
+        !ok,
+        "trailing space subdir must fail instead of being trimmed: {stderr}"
+    );
+    assert!(stderr.contains("안전하지 않은 대상 하위 폴더"), "{stderr}");
+    assert!(!dest.exists());
+
+    // P2-R2-03: 공백만 있는 하위 폴더·앞 공백 하위 폴더도 거부한다.
+    for bad in ["   ", " leading"] {
+        let bad_ws = root.join(format!("ws_{}.tsv", bad.len()));
+        fs::write(&bad_ws, format!("a\t{}\t{bad}\n", src_file.display())).expect("원본목록");
+        let (ok_ws, _, err_ws) = run_bin(&[
+            "--judge-dir",
+            &judge.display().to_string(),
+            "--source-map",
+            &bad_ws.display().to_string(),
+            "--dest",
+            &dest.display().to_string(),
+        ]);
+        assert!(!ok_ws, "{bad:?} subdir must be rejected: {err_ws}");
+        assert!(!dest.exists());
+    }
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(windows)]
+#[test]
+fn 정션_탈출_하위폴더는_파일을_쓰지_않고_차단한다() {
+    let root = temp_root("정션탈출");
+    let (judge, _map, dest) = setup(&root);
+    let outside = root.join("외부 폴더");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    let junc = dest.join("05_아카이브");
+    let mk = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junc.display().to_string(),
+            &outside.display().to_string(),
+        ])
+        .output()
+        .expect("mklink 실행");
+    assert!(
+        mk.status.success(),
+        "Windows NTFS 정션(mklink /J) 생성 실패: {}",
+        String::from_utf8_lossy(&mk.stderr)
+    );
+    let src_file = root.join("원본 폴더").join("a.jpg");
+    let map_j = root.join("junc_map.tsv");
+    fs::write(&map_j, format!("a\t{}\t05_아카이브\n", src_file.display())).unwrap();
+    fs::write(judge.join("판정_x.tsv"), "a\t가\tA\t\n").unwrap();
+
+    let (ok, _stdout, stderr) = run_bin(&[
+        "--judge-dir",
+        &judge.display().to_string(),
+        "--source-map",
+        &map_j.display().to_string(),
+        "--dest",
+        &dest.display().to_string(),
+    ]);
+    assert!(!ok, "정션 탈출은 실패해야 한다: {stderr}");
+    assert!(
+        !outside.join("가-A.jpg").exists(),
+        "정션 너머 외부 폴더에 파일을 쓰면 안 된다"
+    );
+    let _ = fs::remove_dir(&junc);
     fs::remove_dir_all(&root).ok();
 }

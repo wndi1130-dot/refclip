@@ -37,6 +37,8 @@ pub enum ApplyError {
     BadLine { file: String, line: usize },
     /// 판정에 있는데 원본 목록에 없는 키.
     UnknownKey(String),
+    /// 대상 하위 폴더가 안전하지 않다(절대경로·`..`·예약 이름 등).
+    UnsafeSubdir(String),
 }
 
 impl fmt::Display for ApplyError {
@@ -46,8 +48,55 @@ impl fmt::Display for ApplyError {
                 write!(f, "{file} {line}번째 줄이 칸이 모자랍니다")
             }
             ApplyError::UnknownKey(k) => write!(f, "원본 목록에 없는 키입니다: {k}"),
+            ApplyError::UnsafeSubdir(s) => {
+                write!(f, "안전하지 않은 대상 하위 폴더입니다: {s}")
+            }
         }
     }
+}
+
+/// 윈도에서 못 쓰는 장치 이름(확장자 유무와 상관없이 예약).
+const RESERVED_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+fn is_reserved_segment(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg);
+    RESERVED_NAMES.iter().any(|r| stem.eq_ignore_ascii_case(r))
+}
+
+/// 대상 뿌리 기준 상대 폴더(`05_아카이브/비행기`)가 안전한지 검사한다.
+///
+/// `..`·드라이브 문자·앞/뒤 구분자·NUL·제어문자·윈도 예약 이름·끝 점/공백을 모두
+/// 거부한다. 빈 문자열(대상 뿌리 바로 아래)은 허용한다.
+pub fn validate_subdir(subdir: &str) -> Result<(), ApplyError> {
+    // 원문 그대로 검사한다(공백만 있는 값·앞/뒤 공백·끝 점 모두 거부; 빈 문자열만 뿌리 허용).
+    let raw = subdir;
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if raw.contains('\0') || raw.chars().any(|c| (c as u32) < 0x20) {
+        return Err(ApplyError::UnsafeSubdir(subdir.to_string()));
+    }
+    if raw.starts_with(['/', '\\']) || raw.ends_with(['/', '\\']) {
+        return Err(ApplyError::UnsafeSubdir(subdir.to_string()));
+    }
+    if raw.contains([':', '\\']) {
+        return Err(ApplyError::UnsafeSubdir(subdir.to_string()));
+    }
+    for seg in raw.split('/') {
+        if seg.trim().is_empty() || seg == "." || seg == ".." {
+            return Err(ApplyError::UnsafeSubdir(subdir.to_string()));
+        }
+        if seg.starts_with(' ') || seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(ApplyError::UnsafeSubdir(subdir.to_string()));
+        }
+        if is_reserved_segment(seg) {
+            return Err(ApplyError::UnsafeSubdir(subdir.to_string()));
+        }
+    }
+    Ok(())
 }
 
 impl std::error::Error for ApplyError {}
@@ -154,10 +203,12 @@ pub fn parse_sources(file: &str, text: &str) -> Result<Vec<Source>, ApplyError> 
                 line: i + 1,
             });
         }
+        let subdir = cols[2].to_string();
+        validate_subdir(&subdir)?;
         out.push(Source {
             key: cols[0].trim().to_string(),
             path: cols[1].trim().to_string(),
-            subdir: cols[2].trim().to_string(),
+            subdir,
         });
     }
     Ok(out)
@@ -168,6 +219,16 @@ pub fn parse_sources(file: &str, text: &str) -> Result<Vec<Source>, ApplyError> 
 /// 원본 목록에 없는 키는 [`ApplyError::UnknownKey`]로 돌려주지 않고 `missing`에 모아 준다.
 /// 한 키가 판정에 두 번 나오면 처음 것만 쓴다.
 pub fn plan(verdicts: &[Verdict], sources: &[Source]) -> (Vec<Move>, Vec<String>) {
+    // 안전하지 않은 하위 폴더는 옮길 일에서 뺀다(경로 탈출 방지). 조용히 버리지 않도록
+    // 진짜 실행기(`refapply`)는 [`plan_validated`]로 먼저 오류를 낸다.
+    plan_validated(verdicts, sources).unwrap_or_default()
+}
+
+/// [`plan`]과 같지만 안전하지 않은 `subdir`가 있으면 오류로 멈춘다.
+pub fn plan_validated(
+    verdicts: &[Verdict],
+    sources: &[Source],
+) -> Result<(Vec<Move>, Vec<String>), ApplyError> {
     let by_key: BTreeMap<&str, &Source> = sources.iter().map(|s| (s.key.as_str(), s)).collect();
     let mut used: BTreeMap<String, usize> = BTreeMap::new();
     let mut seen: BTreeMap<&str, ()> = BTreeMap::new();
@@ -181,6 +242,7 @@ pub fn plan(verdicts: &[Verdict], sources: &[Source]) -> (Vec<Move>, Vec<String>
             missing.push(v.key.clone());
             continue;
         };
+        validate_subdir(&src.subdir)?;
         let name = target_name(&v.korean, &v.english, &extension_of(&src.path));
         let name = dedupe(&mut used, &name);
         let to_rel = if src.subdir.is_empty() {
@@ -193,7 +255,7 @@ pub fn plan(verdicts: &[Verdict], sources: &[Source]) -> (Vec<Move>, Vec<String>
             to_rel,
         });
     }
-    (moves, missing)
+    Ok((moves, missing))
 }
 
 #[cfg(test)]
@@ -326,5 +388,67 @@ mod tests {
     #[test]
     fn 원본목록_칸이_모자라면_오류다() {
         assert!(parse_sources("s", "a\tC:/x.jpg\n").is_err());
+    }
+
+    #[test]
+    fn 안전한_하위폴더만_받는다() {
+        for ok in ["", "05_아카이브", "05_아카이브/비행기", "a-b_c 1"] {
+            assert!(validate_subdir(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn 위험한_하위폴더는_거부한다() {
+        for bad in [
+            "..",
+            "../x",
+            "a/../../b",
+            "a/./b",
+            "/abs",
+            "\\abs",
+            "a\\b",
+            "C:/x",
+            "c:",
+            "a\0b",
+            "a.",
+            "a ",
+            "con",
+            "NUL.txt",
+            "aux/data",
+            "COM1",
+            "a//b",
+            "a/",
+        ] {
+            assert_eq!(
+                validate_subdir(bad),
+                Err(ApplyError::UnsafeSubdir(bad.to_string())),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn 원본목록_읽을_때_위험한_폴더는_오류다() {
+        assert!(parse_sources("s", "a\tC:/x.jpg\t../밖\n").is_err());
+        assert!(parse_sources("s", "a\tC:/x.jpg\t05_아카이브\n").is_ok());
+    }
+
+    #[test]
+    fn plan_validated는_위험한_폴더에서_멈춘다() {
+        let v = vec![Verdict {
+            key: "a".into(),
+            korean: "가".into(),
+            english: "A".into(),
+            reason: String::new(),
+        }];
+        let s = vec![Source {
+            key: "a".into(),
+            path: "C:/x/a.jpg".into(),
+            subdir: "../../밖".into(),
+        }];
+        assert_eq!(
+            plan_validated(&v, &s),
+            Err(ApplyError::UnsafeSubdir("../../밖".into()))
+        );
     }
 }

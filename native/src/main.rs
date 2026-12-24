@@ -6,16 +6,20 @@
 use std::env;
 use std::io;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use refclip_host::config::Config;
-use refclip_host::gallery::{ensure_serve_running, is_serve_running, list_sections, rebuild_html};
+use refclip_host::gallery::{
+    ensure_serve_running, is_serve_running, list_sections, rebuild_html, verify_gallery_session,
+};
 use refclip_host::media::ffmpeg_available;
 use refclip_host::net::{HttpFetcher, UreqClient};
-use refclip_host::protocol::{read_frame, write_frame, Request, Response};
+use refclip_host::protocol::{read_frame, write_response, Request, Response};
 use refclip_host::store::{
     cleanup_stale_staging, list_unclassified, move_items, recent_saves, save_item,
     save_result_to_json, SaveRequest, SavedIndex,
@@ -38,13 +42,53 @@ impl Drop for WorkerPermit {
     }
 }
 
-fn acquire_worker(gate: &Arc<WorkerGate>) -> WorkerPermit {
+fn acquire_worker(gate: &Arc<WorkerGate>, write_failed: &AtomicBool) -> Option<WorkerPermit> {
     let mut n = gate.active.lock().unwrap_or_else(|e| e.into_inner());
     while *n >= MAX_CONCURRENT_WORKERS {
-        n = gate.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+        if write_failed.load(Ordering::Acquire) {
+            return None;
+        }
+        let (guard, _) = gate
+            .cv
+            .wait_timeout(n, Duration::from_millis(25))
+            .unwrap_or_else(|e| e.into_inner());
+        n = guard;
+    }
+    if write_failed.load(Ordering::Acquire) {
+        return None;
     }
     *n += 1;
-    WorkerPermit(Arc::clone(gate))
+    Some(WorkerPermit(Arc::clone(gate)))
+}
+
+fn wait_handles_bounded(
+    mut handles: Vec<thread::JoinHandle<()>>,
+    write_failed: &AtomicBool,
+    abort_grace: Duration,
+) {
+    // P2-R2-01: 진입 시점에 write_failed=false 여도 대기 중 true 로 전환되면 즉시 제한 대기로 전환한다.
+    let mut fail_deadline: Option<Instant> = None;
+    loop {
+        let mut idx = 0;
+        while idx < handles.len() {
+            if handles[idx].is_finished() {
+                let h = handles.swap_remove(idx);
+                let _ = h.join();
+            } else {
+                idx += 1;
+            }
+        }
+        if handles.is_empty() {
+            break;
+        }
+        if write_failed.load(Ordering::Acquire) {
+            let dl = fail_deadline.get_or_insert_with(|| Instant::now() + abort_grace);
+            if Instant::now() >= *dl {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn dispatch(cfg: &Config, client: &dyn HttpFetcher, req: Request) -> Response {
@@ -80,7 +124,7 @@ fn dispatch(cfg: &Config, client: &dyn HttpFetcher, req: Request) -> Response {
                     "unclassified_pin_anchor": uncl_pin_anchor,
                     "ffmpeg_ok": ffmpeg_available(&cfg.ffmpeg_bin),
                     "refgallery_ok": cfg.refgallery_bin.is_file(),
-                    "refserve_running": is_serve_running(cfg.serve_port),
+                    "refserve_running": is_serve_running(cfg),
                     "serve_port": cfg.serve_port,
                     "saved_x_count": idx.x_ids.len(),
                     "saved_pin_count": idx.pin_ids.len(),
@@ -236,6 +280,19 @@ fn dispatch(cfg: &Config, client: &dyn HttpFetcher, req: Request) -> Response {
             }
             Err(e) => Response::err(req_id, e),
         },
+        Request::VerifyGallerySession {
+            session_token,
+            port,
+            ..
+        } => match verify_gallery_session(cfg, &session_token, port) {
+            Ok(()) => Response::ok(
+                req_id,
+                "ok",
+                "갤러리 세션 검증됨",
+                json!({ "verified": true }),
+            ),
+            Err(e) => Response::err(req_id, e),
+        },
     }
 }
 
@@ -245,34 +302,69 @@ fn run_stdio_loop(cfg: &Config) -> ExitCode {
     let _ = cleanup_stale_staging(cfg);
     let cfg = Arc::new(cfg.clone());
     let out_lock = Arc::new(Mutex::new(io::stdout()));
+    let write_failed = Arc::new(AtomicBool::new(false));
     let gate = Arc::new(WorkerGate {
         active: Mutex::new(0),
         cv: Condvar::new(),
     });
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Result<Vec<u8>, String>>>(32);
+    let _stdin_thread = thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        loop {
+            match read_frame(&mut reader) {
+                Ok(Some(buf)) => {
+                    if tx.send(Some(Ok(buf))).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(None);
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(Some(Err(e.to_string())));
+                    break;
+                }
+            }
+        }
+    });
     let mut handles = Vec::new();
 
     loop {
-        let raw = match read_frame(&mut reader) {
-            Ok(Some(buf)) => buf,
+        if write_failed.load(Ordering::Acquire) {
+            break;
+        }
+        let raw = match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(Some(Ok(buf))) => buf,
             Ok(None) => break,
-            Err(e) => {
+            Ok(Some(Err(e))) => {
                 let resp = Response::err("", format!("프레임 읽기 오류: {e}"));
                 if let Ok(mut w) = out_lock.lock() {
-                    let _ = write_frame(&mut *w, &resp);
+                    let _ = write_response(&mut *w, &resp);
                 }
                 return ExitCode::from(1);
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
         let req = match serde_json::from_slice::<Request>(&raw) {
             Ok(r) => r,
             Err(e) => {
                 let resp = Response::err("", format!("요청 JSON 해석 실패: {e}"));
-                if let Ok(mut w) = out_lock.lock() {
-                    if write_frame(&mut *w, &resp).is_err() {
-                        return ExitCode::from(1);
+                match out_lock.lock() {
+                    Ok(mut w) => {
+                        if write_response(&mut *w, &resp).is_err() {
+                            write_failed.store(true, Ordering::Release);
+                            gate.cv.notify_all();
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        write_failed.store(true, Ordering::Release);
+                        gate.cv.notify_all();
+                        break;
                     }
                 }
                 continue;
@@ -282,23 +374,41 @@ fn run_stdio_loop(cfg: &Config) -> ExitCode {
         // 완료된 스레드 핸들 정리
         handles.retain(|h: &thread::JoinHandle<()>| !h.is_finished());
 
-        let permit = acquire_worker(&gate);
+        let Some(permit) = acquire_worker(&gate, &write_failed) else {
+            break;
+        };
         let cfg_c = Arc::clone(&cfg);
         let out_c = Arc::clone(&out_lock);
+        let wf_c = Arc::clone(&write_failed);
+        let gate_c = Arc::clone(&gate);
         handles.push(thread::spawn(move || {
             let _permit = permit;
+            if wf_c.load(Ordering::Acquire) {
+                return;
+            }
             let client = UreqClient::new(cfg_c.allow_loopback_http);
             let resp = dispatch(&cfg_c, &client, req);
-            if let Ok(mut w) = out_c.lock() {
-                let _ = write_frame(&mut *w, &resp);
+            match out_c.lock() {
+                Ok(mut w) => {
+                    if write_response(&mut *w, &resp).is_err() {
+                        wf_c.store(true, Ordering::Release);
+                        gate_c.cv.notify_all();
+                    }
+                }
+                Err(_) => {
+                    wf_c.store(true, Ordering::Release);
+                    gate_c.cv.notify_all();
+                }
             }
         }));
     }
 
-    for h in handles {
-        let _ = h.join();
+    wait_handles_bounded(handles, &write_failed, Duration::from_millis(200));
+    if write_failed.load(Ordering::Acquire) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
-    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -338,4 +448,66 @@ fn main() -> ExitCode {
     }
 
     run_stdio_loop(&cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquire_worker_aborts_promptly_on_write_failed() {
+        let gate = Arc::new(WorkerGate {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        });
+        let write_failed = Arc::new(AtomicBool::new(false));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_WORKERS {
+            held.push(acquire_worker(&gate, &write_failed).expect("slot available"));
+        }
+        let gate_bg = Arc::clone(&gate);
+        let wf_bg = Arc::clone(&write_failed);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(35));
+            wf_bg.store(true, Ordering::Release);
+            gate_bg.cv.notify_all();
+        });
+        let start = Instant::now();
+        let next = acquire_worker(&gate, &write_failed);
+        assert!(next.is_none(), "must abort waiting when stdout broke");
+        assert!(start.elapsed() < Duration::from_millis(400));
+        let _ = trigger.join();
+        drop(held);
+    }
+
+    #[test]
+    fn wait_handles_bounded_skips_stalled_workers_when_write_failed() {
+        let wf = AtomicBool::new(true);
+        let stalled = thread::spawn(|| thread::sleep(Duration::from_secs(3)));
+        let start = Instant::now();
+        wait_handles_bounded(vec![stalled], &wf, Duration::from_millis(60));
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "bounded wait must not block on stalled workers"
+        );
+    }
+
+    #[test]
+    fn wait_handles_bounded_switches_to_bounded_on_late_write_failed() {
+        // P2-R2-01: 진입 시점 false -> 대기 중 true 전환 시 무제한 join 으로 빠지지 않아야 한다.
+        let wf = Arc::new(AtomicBool::new(false));
+        let wf_bg = Arc::clone(&wf);
+        let stalled = thread::spawn(|| thread::sleep(Duration::from_secs(3)));
+        let flipper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(35));
+            wf_bg.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        wait_handles_bounded(vec![stalled], &wf, Duration::from_millis(60));
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "false->true transition during shutdown must stay bounded"
+        );
+        let _ = flipper.join();
+    }
 }
